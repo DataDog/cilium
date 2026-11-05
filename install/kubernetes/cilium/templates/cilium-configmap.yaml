@@ -1219,6 +1219,12 @@ data:
 {{- if .Values.ipam.multiPoolPreAllocation }}
   ipam-multi-pool-pre-allocation: {{ .Values.ipam.multiPoolPreAllocation | quote }}
 {{- end }}
+{{- if or .Values.ipam.cloudRelease (and .Values.eni.enabled .Values.eni.awsReleaseExcessIPs) }}
+  ipam-cloud-release: "true"
+{{- end }}
+{{- if .Values.ipam.cloudReleaseDelay }}
+  ipam-cloud-release-delay: {{ include "validateDuration" .Values.ipam.cloudReleaseDelay | quote }}
+{{- end }}
 
 {{- if .Values.ipam.ciliumNodeUpdateRate }}
   ipam-cilium-node-update-rate: {{ include "validateDuration" .Values.ipam.ciliumNodeUpdateRate | quote }}
@@ -1279,7 +1285,7 @@ data:
 {{- if .Values.ipam.operator.externalAPILimitQPS }}
   limit-ipam-api-qps: {{ .Values.ipam.operator.externalAPILimitQPS | quote }}
 {{- end }}
-{{- if or .Values.ipam.operator.releaseExcessIPs (and .Values.eni.enabled .Values.eni.awsReleaseExcessIPs) }}
+{{- if or .Values.ipam.cloudRelease (and .Values.eni.enabled .Values.eni.awsReleaseExcessIPs) }}
   ipam-release-excess-ips: "true"
 {{- end }}
 {{- if not (kindIs "invalid" .Values.ipam.operator.excessIPReleaseDelay) }}

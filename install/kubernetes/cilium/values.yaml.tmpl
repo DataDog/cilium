@@ -1506,7 +1506,8 @@ endpointLockdownOnMapOverflow: false
 eni:
   # -- Enable Elastic Network Interface (ENI) integration.
   enabled: false
-  # -- Release IPs not used from the ENI (deprecated, please use 'ipam.operator.releaseExcessIPs' instead)
+  # -- Release IPs not used from the ENI. Also enables agent-side release when
+  # ENI integration is enabled (deprecated, please use 'ipam.cloudRelease' instead).
   awsReleaseExcessIPs: false
   # -- Enable ENI prefix delegation
   awsEnablePrefixDelegation: false
@@ -2551,6 +2552,16 @@ ipam:
   ciliumNodeUpdateRate: "15s"
   # -- Pre-allocation settings for IPAM in Multi-Pool mode
   multiPoolPreAllocation: ""
+  # -- Release CIDRs which are no longer needed in cloud IPAM modes (`eni`,
+  # `azure`, `alibabacloud`). Also enabled in ENI mode by the deprecated
+  # `eni.awsReleaseExcessIPs`. If neither option is enabled, CIDRs assigned
+  # to a node are never released.
+  cloudRelease: false
+  # -- (string) How long a CIDR has to stay unused and in excess before it is
+  # released in cloud IPAM modes (`eni`, `azure`, `alibabacloud`). Only
+  # effective if `ipam.cloudRelease` is enabled.
+  # @default -- `"3m"`
+  cloudReleaseDelay: ""
   # -- Install ingress/egress routes through uplink on host for Pods when working with delegated IPAM plugin.
   installUplinkRoutesForDelegatedIPAM: false
   operator:
@@ -2597,13 +2608,12 @@ ipam:
     # refill the bucket up to the burst size capacity.
     # @default -- `4.0`
     externalAPILimitQPS: ~
-    # -- Release excess IP addresses from cloud provider interfaces.
-    releaseExcessIPs: false
     # @schema
     # type: [null, integer]
     # @schema
     # -- (int) Number of seconds the operator waits before releasing an IP
-    # address previously marked as excess.
+    # address previously marked as excess. Once the cluster is upgraded to
+    # Cilium v1.21 this can be safely set to 0.
     # @default -- `180`
     excessIPReleaseDelay: ~
   # -- NodeSpec configuration for the IPAM
