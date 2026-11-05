@@ -40,7 +40,6 @@ import (
 	"github.com/cilium/cilium/pkg/ipam/service/ipallocator"
 	"github.com/cilium/cilium/pkg/ipam/types"
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
-	cilium_v2 "github.com/cilium/cilium/pkg/k8s/client/clientset/versioned/typed/cilium.io/v2"
 	k8sClient "github.com/cilium/cilium/pkg/k8s/client/testutils"
 	"github.com/cilium/cilium/pkg/k8s/resource"
 	"github.com/cilium/cilium/pkg/lock"
@@ -136,6 +135,7 @@ func Test_MultiPoolManager(t *testing.T) {
 			CNClient:             clientset.CiliumV2().CiliumNodes(),
 			JobGroup:             jg,
 			PoolSpecAccessors:    MultiPoolAccessor,
+			CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 		})
 
 		// Wait for agent pre-allocation request, then validate it
@@ -581,6 +581,7 @@ func Test_MultiPoolManager_ReleaseAllCIDRs(t *testing.T) {
 			CNClient:             clientset.CiliumV2().CiliumNodes(),
 			JobGroup:             jg,
 			PoolSpecAccessors:    MultiPoolAccessor,
+			CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 		})
 
 		// Wait for manager to initialize and observe the pools
@@ -710,6 +711,7 @@ func Test_MultiPoolManager_ReleaseUnusedCIDR(t *testing.T) {
 		JobGroup:             jg,
 		PoolSpecAccessors:    MultiPoolAccessor,
 		Metrics:              m,
+		CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 	})
 
 	<-events // first upsert (initial node)
@@ -757,179 +759,110 @@ func Test_MultiPoolManager_ReleaseUnusedCIDR(t *testing.T) {
 	assert.Equal(t, 0, testutil.CollectAndCount(m.NeededIPs))
 }
 
-// fakeCiliumNodeClient stores the CiliumNode last written by the manager,
-// unless err is set.
-type fakeCiliumNodeClient struct {
-	cilium_v2.CiliumNodeInterface
-	node *ciliumv2.CiliumNode
-	err  error
-}
+// Test_MultiPoolManager_CIDRReleaseConfig verifies that unused CIDRs are kept
+// when release is disabled, and only released after the delay otherwise.
+func Test_MultiPoolManager_CIDRReleaseConfig(t *testing.T) {
+	cidr1 := netip.MustParsePrefix("10.0.10.0/32")
+	cidr2 := netip.MustParsePrefix("10.0.11.0/32")
 
-func (f *fakeCiliumNodeClient) Update(_ context.Context, node *ciliumv2.CiliumNode, _ metav1.UpdateOptions) (*ciliumv2.CiliumNode, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	f.node = node.DeepCopy()
-	return node, nil
-}
-
-// podCIDRsAccessor mimics cloud IPAM modes, where the CIDRs assigned to the
-// node are not read from the Allocated field written by the agent.
-var podCIDRsAccessor = PoolSpecAccessors{
-	FromResource: func(cn *ciliumv2.CiliumNode) types.IPAMPoolSpec {
-		spec := cn.Spec.IPAM.Pools
-		spec.Allocated = nil
-		if len(cn.Spec.IPAM.PodCIDRs) > 0 {
-			spec.Allocated = []types.IPAMPoolAllocation{{Pool: "default", CIDRs: cn.Spec.IPAM.PodCIDRs}}
-		}
-		return spec
-	},
-	ToResource: MultiPoolAccessor.ToResource,
-}
-
-func newReleasedCIDRsTestManager(t *testing.T) (*MultiPoolManager, *fakeCiliumNodeClient) {
-	cnClient := &fakeCiliumNodeClient{}
-	return &MultiPoolManager{
-		logger:                 hivetest.Logger(t),
-		ipv4Enabled:            true,
-		preallocatedIPsPerPool: preAllocatePerPool{},
-		pendingIPsPerPool:      newPendingAllocationsPerPool(hivetest.Logger(t)),
-		pools:                  map[Pool]*poolPair{},
-		poolsUpdated:           make(chan struct{}, 1),
-		staticIPUpdated:        make(chan struct{}, 1),
-		finishedRestore:        map[Family]bool{IPv4: true},
-		nodeSynced:             true,
-		k8sUpdater:             job.NewTrigger(),
-		cnClient:               cnClient,
-		localNodeUpdateFn:      func() {},
-		poolsAccessor:          podCIDRsAccessor,
-		skipMasqueradeForPool:  func(Pool) (bool, error) { return false, nil },
-		metrics:                NewMultiPoolMetrics(),
-	}, cnClient
-}
-
-func TestMultiPoolManagerAdvertisesReleasedCIDRs(t *testing.T) {
-	cidr1 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.10.0/32"))
-	cidr2 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.11.0/32"))
-	mgr, cnClient := newReleasedCIDRsTestManager(t)
-
-	mgr.ciliumNodeUpdated(&ciliumv2.CiliumNode{
-		Spec: ciliumv2.NodeSpec{IPAM: types.IPAMSpec{PodCIDRs: []iputil.Prefix{cidr1, cidr2}}},
-	})
-	_, err := mgr.AllocateIP(cidr1.Addr(), "pod-a", "default", IPv4, false)
-	require.NoError(t, err)
-
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Equal(t, types.IPAMPoolSpec{
-		Requested: []types.IPAMPoolRequest{{Pool: "default", Needed: types.IPAMPoolDemand{IPv4Addrs: 1}}},
-		Allocated: []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}},
-		Released:  []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr2}}},
-	}, cnClient.node.Spec.IPAM.Pools)
-
-	// The echo of our own update still assigns cidr2, so it stays released.
-	mgr.ciliumNodeUpdated(cnClient.node)
-	require.Zero(t, mgr.capacity(IPv4))
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Equal(t, []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr2}}}, cnClient.node.Spec.IPAM.Pools.Released)
-
-	// cidr2 is no longer advertised once it is unassigned from the node.
-	detached := cnClient.node.DeepCopy()
-	detached.Spec.IPAM.PodCIDRs = []iputil.Prefix{cidr1}
-	mgr.ciliumNodeUpdated(detached)
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Empty(t, cnClient.node.Spec.IPAM.Pools.Released)
-	require.Equal(t, []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}}, cnClient.node.Spec.IPAM.Pools.Allocated)
-}
-
-func TestMultiPoolManagerAdvertisesReleasedCIDRsInMultiPoolMode(t *testing.T) {
-	cidr1 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.10.0/32"))
-	cidr2 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.11.0/32"))
-	mgr, cnClient := newReleasedCIDRsTestManager(t)
-	mgr.poolsAccessor = MultiPoolAccessor
-
-	mgr.ciliumNodeUpdated(&ciliumv2.CiliumNode{
-		Spec: ciliumv2.NodeSpec{IPAM: types.IPAMSpec{Pools: types.IPAMPoolSpec{
-			Allocated: []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1, cidr2}}},
-		}}},
-	})
-	_, err := mgr.AllocateIP(cidr1.Addr(), "pod-a", "default", IPv4, false)
-	require.NoError(t, err)
-
-	// cidr2 stays released if the update releasing it fails.
-	cnClient.err = k8sErrors.NewConflict(ciliumv2.Resource("ciliumnodes"), "node", errors.New("conflict"))
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	cnClient.err = nil
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Equal(t, types.IPAMPoolSpec{
-		Requested: []types.IPAMPoolRequest{{Pool: "default", Needed: types.IPAMPoolDemand{IPv4Addrs: 1}}},
-		Allocated: []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}},
-		Released:  []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr2}}},
-	}, cnClient.node.Spec.IPAM.Pools)
-	released := cnClient.node.DeepCopy()
-
-	// The echo of the update unassigns cidr2, so it is no longer reported.
-	mgr.ciliumNodeUpdated(released)
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Equal(t, []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}}, cnClient.node.Spec.IPAM.Pools.Allocated)
-	require.Empty(t, cnClient.node.Spec.IPAM.Pools.Released)
-
-	// After a restart, the reported cidr2 is not restored as it is no
-	// longer assigned to the node.
-	mgr, cnClient = newReleasedCIDRsTestManager(t)
-	mgr.poolsAccessor = MultiPoolAccessor
-	mgr.finishedRestore[IPv4] = false
-	mgr.ciliumNodeUpdated(released)
-	_, err = mgr.AllocateIP(cidr2.Addr(), "pod-b", "default", IPv4, false)
-	require.Error(t, err)
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Empty(t, cnClient.node.Spec.IPAM.Pools.Released)
-}
-
-func TestMultiPoolManagerRestoresReleasedCIDRs(t *testing.T) {
-	cidr1 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.10.0/32"))
-	cidr2 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.11.0/32"))
-	cidr3 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.12.0/32"))
-	mgr, cnClient := newReleasedCIDRsTestManager(t)
-	mgr.finishedRestore[IPv4] = false
-
-	// cidr3 was unassigned while the agent was down.
-	mgr.ciliumNodeUpdated(&ciliumv2.CiliumNode{
-		Spec: ciliumv2.NodeSpec{IPAM: types.IPAMSpec{
-			PodCIDRs: []iputil.Prefix{cidr1, cidr2},
-			Pools: types.IPAMPoolSpec{
-				Allocated: []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}},
-				Released:  []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr2, cidr3}}},
+	setup := func(t *testing.T, release CIDRReleaseConfig) (*MultiPoolManager, *fakeK8sCiliumNodeAPIResource) {
+		events := make(chan string, 16)
+		fakeK8sAPI := &fakeK8sCiliumNodeAPIResource{
+			c:    make(chan resource.Event[*ciliumv2.CiliumNode]),
+			node: &ciliumv2.CiliumNode{},
+			onUpsertEvent: func(err error) {
+				events <- "upsert"
 			},
-		}},
-	})
-	_, err := mgr.AllocateIP(cidr1.Addr(), "pod-a", "default", IPv4, false)
-	require.NoError(t, err)
-	_, err = mgr.AllocateIP(cidr2.Addr(), "pod-b", "default", IPv4, false)
-	require.Error(t, err, "restored released CIDR must not be reused")
-	require.Zero(t, mgr.capacity(IPv4), "restored released CIDR must not be reused")
+			onDeleteEvent: func(err error) {},
+		}
 
-	require.NoError(t, mgr.updateLocalNode(t.Context()))
-	require.Equal(t, []types.IPAMPoolAllocation{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}}, cnClient.node.Spec.IPAM.Pools.Allocated)
-	require.Equal(t, []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr2}}}, cnClient.node.Spec.IPAM.Pools.Released)
-}
+		go fakeK8sAPI.updateNode(&ciliumv2.CiliumNode{
+			ObjectMeta: metav1.ObjectMeta{Name: nodeTypes.GetName()},
+			Spec: ciliumv2.NodeSpec{
+				IPAM: types.IPAMSpec{
+					Pools: types.IPAMPoolSpec{
+						Allocated: []types.IPAMPoolAllocation{{
+							Pool:  "default",
+							CIDRs: []iputil.Prefix{iputil.PrefixFrom(cidr1), iputil.PrefixFrom(cidr2)},
+						}},
+					},
+				},
+			},
+		})
 
-func TestMultiPoolManagerRestoresReleasedCIDRsOnlyOnce(t *testing.T) {
-	cidr1 := iputil.PrefixFrom(netip.MustParsePrefix("10.0.10.0/32"))
-	mgr, _ := newReleasedCIDRsTestManager(t)
+		var jg job.Group
+		h := hive.New(
+			cell.Invoke(func(jg_ job.Group) { jg = jg_ }),
+		)
+		tlog := hivetest.Logger(t, hivetest.LogLevel(slog.LevelError))
+		require.NoError(t, h.Start(tlog, t.Context()))
+		t.Cleanup(func() { h.Stop(tlog, context.Background()) })
 
-	node := &ciliumv2.CiliumNode{
-		Spec: ciliumv2.NodeSpec{IPAM: types.IPAMSpec{PodCIDRs: []iputil.Prefix{cidr1}}},
+		mgr := NewMultiPoolManager(MultiPoolManagerParams{
+			Logger:               hivetest.Logger(t),
+			IPv4Enabled:          true,
+			CiliumNodeUpdateRate: time.Nanosecond,
+			PreallocMap:          preAllocatePerPool{},
+			Node:                 fakeK8sAPI,
+			CNClient:             fakeK8sAPI,
+			JobGroup:             jg,
+			PoolSpecAccessors:    MultiPoolAccessor,
+			CIDRRelease:          release,
+		})
+
+		<-events // first upsert (initial node)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.True(c, mgr.isNodeSynced())
+		}, time.Second, time.Millisecond)
+
+		_, err := mgr.AllocateIP(netip.MustParseAddr("10.0.10.0"), "pod-a", "default", IPv4, false)
+		require.NoError(t, err)
+		mgr.RestoreFinished(IPv4)
+		mgr.RestoreFinished(IPv6)
+
+		return mgr, fakeK8sAPI
 	}
-	mgr.ciliumNodeUpdated(node)
 
-	// Later updates do not restore released CIDRs: the in-memory state is
-	// authoritative.
-	stale := node.DeepCopy()
-	stale.Spec.IPAM.Pools.Released = []types.IPAMPoolRelease{{Pool: "default", CIDRs: []iputil.Prefix{cidr1}}}
-	mgr.ciliumNodeUpdated(stale)
-	result, err := mgr.AllocateNext("pod-a", "default", IPv4, false)
-	require.NoError(t, err)
-	require.Equal(t, cidr1.Addr(), result.IP)
+	allocatedCIDRs := func(fakeK8sAPI *fakeK8sCiliumNodeAPIResource) []iputil.Prefix {
+		alloc := fakeK8sAPI.currentNode().Spec.IPAM.Pools.Allocated
+		require.Len(t, alloc, 1)
+		return alloc[0].CIDRs
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		mgr, fakeK8sAPI := setup(t, CIDRReleaseConfig{Enabled: false})
+
+		require.NoError(t, mgr.updateLocalNode(t.Context()))
+		require.ElementsMatch(t,
+			[]iputil.Prefix{iputil.PrefixFrom(cidr1), iputil.PrefixFrom(cidr2)},
+			allocatedCIDRs(fakeK8sAPI),
+			"unused CIDRs must be kept when release is disabled",
+		)
+	})
+
+	t.Run("delayed", func(t *testing.T) {
+		delay := 500 * time.Millisecond
+		mgr, fakeK8sAPI := setup(t, CIDRReleaseConfig{Enabled: true, Delay: delay})
+
+		start := time.Now()
+		require.NoError(t, mgr.updateLocalNode(t.Context()))
+		if time.Since(start) < delay {
+			require.ElementsMatch(t,
+				[]iputil.Prefix{iputil.PrefixFrom(cidr1), iputil.PrefixFrom(cidr2)},
+				allocatedCIDRs(fakeK8sAPI),
+				"unused CIDR must be kept until the delay has elapsed",
+			)
+		}
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.NoError(c, mgr.updateLocalNode(t.Context()))
+			alloc := fakeK8sAPI.currentNode().Spec.IPAM.Pools.Allocated
+			if assert.Len(c, alloc, 1) {
+				assert.ElementsMatch(c, []iputil.Prefix{iputil.PrefixFrom(cidr1)}, alloc[0].CIDRs)
+			}
+		}, 10*time.Second, 50*time.Millisecond, "unused CIDR should have been released after the delay")
+		require.GreaterOrEqual(t, time.Since(start), delay)
+	})
 }
 
 // Test_MultiPoolManager_ReleaseUnusedCIDR_PreAllocBuffer verifies that when preAlloc > 0
@@ -1014,6 +947,7 @@ func Test_MultiPoolManager_ReleaseUnusedCIDR_PreAlloc(t *testing.T) {
 		CNClient:             fakeK8sAPI,
 		JobGroup:             jg,
 		PoolSpecAccessors:    MultiPoolAccessor,
+		CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 	})
 
 	<-events // first upsert (initial node)
@@ -1274,6 +1208,7 @@ func Test_MultiPoolManager_UpdateNodeRetries(t *testing.T) {
 			CNClient:             clientset.CiliumV2().CiliumNodes(),
 			JobGroup:             jg,
 			PoolSpecAccessors:    MultiPoolAccessor,
+			CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 		})
 		require.NotNil(t, mgr)
 
@@ -1927,6 +1862,7 @@ func Test_MultiPoolManager_Metrics(t *testing.T) {
 		JobGroup:             jg,
 		PoolSpecAccessors:    MultiPoolAccessor,
 		Metrics:              m,
+		CIDRRelease:          CIDRReleaseConfig{Enabled: true},
 	})
 
 	<-events // first upsert (initial node)
