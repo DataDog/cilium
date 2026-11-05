@@ -74,9 +74,6 @@ func startAlibabaAllocator(p alibabaParams) {
 		LimitIPAMAPIQPS:              p.Cfg.LimitIPAMAPIQPS,
 		AlibabaMetrics:               p.AlibabaMetrics,
 	}
-	if p.Cfg.IPAMReleaseExcessIPs {
-		alloc.ExcessIPReleaseDelay = p.Cfg.ExcessIPReleaseDelay
-	}
 
 	startCloudAllocator(cloudAllocatorBootstrap{
 		Logger:             p.Logger,
