@@ -4,6 +4,8 @@
 package ipam
 
 import (
+	"bytes"
+	"log/slog"
 	"net/netip"
 	"testing"
 
@@ -90,16 +92,16 @@ func TestCIDRPoolReleaseExcessDelay(t *testing.T) {
 		require.NoError(t, pool.allocate(netip.MustParseAddr("10.0.0.1")))
 
 		// p2 is unused and in excess, but has to wait for the delay.
-		pool.releaseExcessCIDRsMultiPool(0, start, delay)
+		pool.releaseExcessCIDRsMultiPool(0, start, delay, nil)
 		require.NotContains(t, pool.released, p2)
 		require.Contains(t, pool.releaseCandidates, p2)
 		require.Len(t, pool.inUseCIDRs(), 2)
 
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay-time.Second), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay-time.Second), delay, nil)
 		require.NotContains(t, pool.released, p2)
 		require.Len(t, pool.inUseCIDRs(), 2)
 
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay), delay, nil)
 		require.Contains(t, pool.released, p2)
 		require.NotContains(t, pool.releaseCandidates, p2)
 		require.Len(t, pool.inUseCIDRs(), 1)
@@ -110,22 +112,22 @@ func TestCIDRPoolReleaseExcessDelay(t *testing.T) {
 		pool.updatePool([]netip.Prefix{p1, p2})
 		require.NoError(t, pool.allocate(netip.MustParseAddr("10.0.0.1")))
 
-		pool.releaseExcessCIDRsMultiPool(0, start, delay)
+		pool.releaseExcessCIDRsMultiPool(0, start, delay, nil)
 		require.Contains(t, pool.releaseCandidates, p2)
 
 		// A pending candidate can still be allocated from.
 		ip := netip.MustParseAddr("10.0.0.17")
 		require.NoError(t, pool.allocate(ip))
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay/2), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay/2), delay, nil)
 		require.NotContains(t, pool.releaseCandidates, p2)
 
 		// Once unused again, the full delay applies from that point on.
 		pool.release(ip)
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay), delay, nil)
 		require.NotContains(t, pool.released, p2)
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay+delay/2), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(delay+delay/2), delay, nil)
 		require.NotContains(t, pool.released, p2)
-		pool.releaseExcessCIDRsMultiPool(0, start.Add(2*delay), delay)
+		pool.releaseExcessCIDRsMultiPool(0, start.Add(2*delay), delay, nil)
 		require.Contains(t, pool.released, p2)
 	})
 
@@ -134,11 +136,11 @@ func TestCIDRPoolReleaseExcessDelay(t *testing.T) {
 		pool.updatePool([]netip.Prefix{p1, p2})
 		require.NoError(t, pool.allocate(netip.MustParseAddr("10.0.0.1")))
 
-		pool.releaseExcessCIDRsMultiPool(0, start, delay)
+		pool.releaseExcessCIDRsMultiPool(0, start, delay, nil)
 		require.Contains(t, pool.releaseCandidates, p2)
 
 		// p1 has 13 free IPs, so needing 20 keeps p2 around.
-		pool.releaseExcessCIDRsMultiPool(20, start.Add(delay), delay)
+		pool.releaseExcessCIDRsMultiPool(20, start.Add(delay), delay, nil)
 		require.NotContains(t, pool.releaseCandidates, p2)
 		require.NotContains(t, pool.released, p2)
 	})
@@ -171,14 +173,64 @@ func TestCIDRPoolReleaseExcessPreservesOrder(t *testing.T) {
 	require.NoError(t, pool.allocate(netip.MustParseAddr("10.0.0.33")))
 
 	// Call it twice: a single reversal would be undone by a second one.
-	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0)
+	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0, nil)
 	require.Equal(t, []netip.Prefix{p1, p2, p3}, allocatorCIDRs(pool))
-	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0)
+	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0, nil)
 	require.Equal(t, []netip.Prefix{p1, p2, p3}, allocatorCIDRs(pool))
 
 	// Releasing a CIDR from the middle keeps the others in order.
 	pool.release(netip.MustParseAddr("10.0.0.17"))
-	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0)
+	pool.releaseExcessCIDRsMultiPool(0, time.Now(), 0, nil)
 	require.Contains(t, pool.released, p2)
 	require.Equal(t, []netip.Prefix{p1, p3}, allocatorCIDRs(pool))
+}
+
+func TestCIDRPoolWarnStalledRelease(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		elapsed         time.Duration
+		needed          int
+		stillAdvertised bool
+		warn            bool
+	}{
+		{"inside grace period", stalledCIDRReleaseWarningDelay - time.Second, 20, true, false},
+		{"demand satisfied", time.Hour, 13, true, false},
+		{"stalled release", stalledCIDRReleaseWarningDelay, 20, true, true},
+		{"no reclaim even after a day", 24 * time.Hour, 20, true, true},
+		{"detached", time.Hour, 20, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			pool := newCIDRPool(slog.New(slog.NewTextHandler(&logs, nil)), true, true)
+			p1 := netip.MustParsePrefix("10.0.0.0/28")
+			p2 := netip.MustParsePrefix("10.0.0.16/28")
+			start := time.Unix(1000, 0)
+			pool.updatePool([]netip.Prefix{p1, p2})
+			require.NoError(t, pool.allocate(p1.Addr()))
+			pool.releaseExcessCIDRsMultiPool(0, start, 0, nil)
+			require.Contains(t, pool.released, p2)
+
+			if tt.stillAdvertised {
+				pool.updatePool([]netip.Prefix{p1, p2})
+			} else {
+				pool.updatePool([]netip.Prefix{p1})
+			}
+			pool.warnStalledRelease(tt.needed, start.Add(tt.elapsed))
+			if tt.warn {
+				require.Contains(t, logs.String(), "level=WARN")
+				require.Contains(t, logs.String(), `msg="Released CIDR is still attached while the pool cannot satisfy demand"`)
+				require.Contains(t, logs.String(), `helpMessage="Agent --ipam-cloud-release may be enabled`)
+				require.Contains(t, logs.String(), "operator --ipam-release-excess-ips is disabled")
+				require.Contains(t, logs.String(), "restarting the agent makes still-attached CIDRs usable again")
+				require.Contains(t, logs.String(), p2.String())
+				// Warn only once per CIDR release, not on each reconciliation.
+				logs.Reset()
+				pool.warnStalledRelease(tt.needed, start.Add(tt.elapsed+time.Hour))
+			}
+			require.Empty(t, logs.String())
+			require.Equal(t, 15, pool.capacity())
+			require.Len(t, pool.inUseCIDRs(), 1)
+			require.Error(t, pool.allocate(p2.Addr()), "a stale advertisement never makes reclaim safe")
+		})
+	}
 }

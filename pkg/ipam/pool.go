@@ -26,6 +26,16 @@ import (
 
 var errAllCIDRsExhausted = errors.New("all CIDR ranges are exhausted")
 
+// Allow multiple one-minute reconciliation cycles and cloud API retries before
+// diagnosing a stalled release. This is not a deadline for safe reuse: an
+// operator or cloud API call can stall indefinitely after starting a detach.
+const stalledCIDRReleaseWarningDelay = 15 * time.Minute
+
+type releasedCIDR struct {
+	since  time.Time
+	warned bool
+}
+
 // A cidrPool manages the allocation of IPs in multiple CIDRs.
 // It maintains one IP allocator for each CIDR in the pool.
 // Unused CIDRs which have been marked as released, but not yet deleted
@@ -42,7 +52,7 @@ type cidrPool struct {
 	logger       *slog.Logger
 	mutex        lock.Mutex
 	ipAllocators []*ipallocator.Range
-	released     map[netip.Prefix]struct{}
+	released     map[netip.Prefix]releasedCIDR
 	removed      map[netip.Prefix]struct{}
 	// releaseCandidates holds unused CIDRs which are waiting for the release
 	// delay to elapse, along with the time they became a candidate.
@@ -58,7 +68,7 @@ type cidrPool struct {
 func newCIDRPool(logger *slog.Logger, allowFirstIP, allowLastIP bool) *cidrPool {
 	return &cidrPool{
 		logger:            logger,
-		released:          map[netip.Prefix]struct{}{},
+		released:          map[netip.Prefix]releasedCIDR{},
 		removed:           map[netip.Prefix]struct{}{},
 		releaseCandidates: map[netip.Prefix]time.Time{},
 		allowFirstIP:      allowFirstIP,
@@ -236,8 +246,8 @@ func (p *cidrPool) capacity() (freeIPs int) {
 // neededIPs free addresses. It is only released once it has stayed a candidate
 // for at least releaseDelay. A CIDR that gets used again, or that is needed to
 // satisfy neededIPs again, stops being a candidate and has to wait the full
-// delay again.
-func (p *cidrPool) releaseExcessCIDRsMultiPool(neededIPs int, now time.Time, releaseDelay time.Duration) {
+// delay again. unreleasable CIDRs remain allocatable but are never released.
+func (p *cidrPool) releaseExcessCIDRsMultiPool(neededIPs int, now time.Time, releaseDelay time.Duration, unreleasable sets.Set[netip.Prefix]) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
@@ -256,7 +266,7 @@ func (p *cidrPool) releaseExcessCIDRsMultiPool(neededIPs int, now time.Time, rel
 		// If the CIDR is not used and releasing it would not take us below
 		// the release threshold, then it is a release candidate.
 		free := ipAllocator.Free()
-		if ipAllocator.Used() == 0 && totalFree-free >= neededIPs {
+		if ipAllocator.Used() == 0 && !unreleasable.Has(cidr) && totalFree-free >= neededIPs {
 			totalFree -= free
 
 			since, ok := p.releaseCandidates[cidr]
@@ -267,7 +277,7 @@ func (p *cidrPool) releaseExcessCIDRsMultiPool(neededIPs int, now time.Time, rel
 				releaseCandidates[cidr] = since
 				retainedAllocators = append(retainedAllocators, ipAllocator)
 			} else {
-				p.released[cidr] = struct{}{}
+				p.released[cidr] = releasedCIDR{since: now}
 				p.logger.Debug("releasing CIDR", logfields.CIDR, cidr)
 			}
 		} else {
@@ -283,6 +293,38 @@ func (p *cidrPool) releaseExcessCIDRsMultiPool(neededIPs int, now time.Time, rel
 	// more IPs than needed.
 	slices.Reverse(retainedAllocators)
 	p.ipAllocators = retainedAllocators
+}
+
+// warnStalledRelease diagnoses stranded CIDRs without reclaiming them: even a
+// still-advertised CIDR might already be detaching in the cloud. Warn at most
+// once per release, and only when the remaining pool cannot satisfy demand.
+func (p *cidrPool) warnStalledRelease(neededIPs int, now time.Time) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	free := 0
+	for _, allocator := range p.ipAllocators {
+		if _, removed := p.removed[allocator.CIDR()]; !removed {
+			free += allocator.Free()
+		}
+	}
+	if free >= neededIPs {
+		return
+	}
+
+	for cidr, release := range p.released {
+		if release.since.IsZero() || release.warned || now.Sub(release.since) < stalledCIDRReleaseWarningDelay {
+			continue
+		}
+		p.logger.Warn("Released CIDR is still attached while the pool cannot satisfy demand",
+			logfields.CIDR, cidr,
+			logfields.HelpMessage, "Agent --ipam-cloud-release may be enabled while operator --ipam-release-excess-ips is disabled, "+
+				"or the operator is refusing the release. Fix the operator configuration; "+
+				"restarting the agent makes still-attached CIDRs usable again.",
+		)
+		release.warned = true
+		p.released[cidr] = release
+	}
 }
 
 func (p *cidrPool) updatePool(prefixes []netip.Prefix) {
@@ -369,7 +411,7 @@ func (p *cidrPool) updatePool(prefixes []netip.Prefix) {
 				"skipping too-small CIDR",
 				logfields.CIDR, prefix,
 			)
-			p.released[prefix] = struct{}{}
+			p.released[prefix] = releasedCIDR{}
 			continue
 		}
 		p.logger.Debug(

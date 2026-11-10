@@ -1945,3 +1945,96 @@ func Test_MultiPoolMetrics_deletePool(t *testing.T) {
 	require.Equal(t, 1, testutil.CollectAndCount(m.AllocatedBlocks))
 	assert.Equal(t, float64(5), m.AvailableIPs.WithLabelValues("other", "ipv4").Get())
 }
+
+// These expected excess values follow calculateExcessIPs in the operator's
+// nodemanager. Requested stays usage+preAlloc, not the retention threshold,
+// so the operator can continue deriving usage from it.
+func Test_MultiPoolManager_CloudCIDRReleaseWatermarks(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		used, preAlloc, min int
+		excess              int
+	}{
+		{"requested below min-allocate", 0, 8, 20, 80},
+		{"requested at min-allocate", 15, 5, 20, 80},
+		{"requested above min-allocate", 22, 8, 20, 70},
+		{"used above min-allocate", 40, 8, 20, 52},
+		{"unset min-allocate", 3, 8, 0, 89},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := hivetest.Logger(t)
+			pool := newCIDRPool(logger, true, true)
+			var cidrs []netip.Prefix
+			for i := range 100 {
+				cidrs = append(cidrs, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), 32))
+			}
+			pool.updatePool(cidrs)
+			for _, cidr := range cidrs[:tt.used] {
+				require.NoError(t, pool.allocate(cidr.Addr()))
+			}
+			pair := &poolPair{v4: pool}
+			mgr := &MultiPoolManager{
+				ipv4Enabled:            true,
+				linearPreAlloc:         true,
+				cidrRelease:            CIDRReleaseConfig{Enabled: true, MatchOperatorPolicy: true},
+				finishedRestore:        map[Family]bool{IPv4: true},
+				pools:                  map[Pool]*poolPair{"default": pair},
+				preallocatedIPsPerPool: preAllocatePerPool{"default": tt.preAlloc},
+				pendingIPsPerPool:      newPendingAllocationsPerPool(logger),
+			}
+			node := &ciliumv2.CiliumNode{Spec: ciliumv2.NodeSpec{IPAM: types.IPAMSpec{
+				MinAllocate: tt.min,
+			}}}
+			needed := mgr.computeNeededIPsPerPoolLocked()["default"]
+			require.Equal(t, tt.used+tt.preAlloc, needed.IPv4Addrs)
+			mgr.releaseExcessCIDRsLocked(pair, needed, node, time.Unix(1000, 0))
+			require.Len(t, pool.released, tt.excess)
+			require.Equal(t, 100-tt.excess, pool.capacity()+pool.inUseIPCount())
+			require.Equal(t, needed, mgr.computeNeededIPsPerPoolLocked()["default"], "retention must not inflate Requested")
+		})
+	}
+}
+
+func Test_MultiPoolManager_CloudCIDRReleaseIPv6(t *testing.T) {
+	for _, matchOperatorPolicy := range []bool{false, true} {
+		for _, linearPreAlloc := range []bool{false, true} {
+			t.Run(fmt.Sprintf("operatorPolicy=%t/linearPreAlloc=%t", matchOperatorPolicy, linearPreAlloc), func(t *testing.T) {
+				v4 := newCIDRPool(hivetest.Logger(t), true, true)
+				v6 := newCIDRPool(hivetest.Logger(t), true, true)
+				v4.updatePool([]netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("10.0.0.2/32")})
+				v6.updatePool([]netip.Prefix{netip.MustParsePrefix("fd00::1/128"), netip.MustParsePrefix("fd00::2/128")})
+				mgr := &MultiPoolManager{
+					linearPreAlloc:  linearPreAlloc,
+					cidrRelease:     CIDRReleaseConfig{Enabled: true, MatchOperatorPolicy: matchOperatorPolicy},
+					finishedRestore: map[Family]bool{IPv4: true, IPv6: true},
+				}
+				mgr.releaseExcessCIDRsLocked(&poolPair{v4: v4, v6: v6}, types.IPAMPoolDemand{IPv4Addrs: 1, IPv6Addrs: 1}, &ciliumv2.CiliumNode{}, time.Unix(1000, 0))
+				require.Len(t, v4.inUseCIDRs(), 1)
+				if matchOperatorPolicy {
+					require.Len(t, v6.inUseCIDRs(), 2, "cloud operators never detach IPv6 CIDRs")
+				} else {
+					require.Len(t, v6.inUseCIDRs(), 1, "plain multi-pool still releases IPv6 immediately")
+				}
+			})
+		}
+	}
+}
+
+func Test_MultiPoolManager_CloudCIDRReleaseUnreleasable(t *testing.T) {
+	pool := newCIDRPool(hivetest.Logger(t), true, true)
+	primary := netip.MustParsePrefix("10.0.0.3/32")
+	pool.updatePool([]netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("10.0.0.2/32"), primary})
+	node := &ciliumv2.CiliumNode{}
+	mgr := &MultiPoolManager{
+		cidrRelease:     CIDRReleaseConfig{Enabled: true, MatchOperatorPolicy: true},
+		finishedRestore: map[Family]bool{IPv4: true},
+		poolsAccessor: PoolSpecAccessors{UnreleasableCIDRs: func(n *ciliumv2.CiliumNode) []netip.Prefix {
+			require.Same(t, node, n)
+			return []netip.Prefix{primary}
+		}},
+	}
+	mgr.releaseExcessCIDRsLocked(&poolPair{v4: pool}, types.IPAMPoolDemand{IPv4Addrs: 1}, node, time.Unix(1000, 0))
+	require.Equal(t, []iputil.Prefix{iputil.PrefixFrom(primary)}, pool.inUseCIDRs())
+	require.Len(t, pool.released, 2)
+	require.NoError(t, pool.allocate(primary.Addr()), "unreleasable IPs must remain allocatable")
+}

@@ -119,6 +119,7 @@ func newCloudMultiPoolAllocators(ctx context.Context, p cloudMultiPoolParams) (i
 		Pool(defaults.IPAMDefaultIPPool): defaults.IPAMPreAllocation,
 	}
 
+	p.CIDRRelease.MatchOperatorPolicy = true
 	mgr := NewMultiPoolManager(MultiPoolManagerParams{
 		Logger:               p.Logger,
 		IPv4Enabled:          p.IPv4Enabled,

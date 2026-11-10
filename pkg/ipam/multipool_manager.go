@@ -256,6 +256,10 @@ type PoolSpecAccessors struct {
 	// ToResource writes the IPAM Pool specs to the CiliumNode.
 	// It returns true if the pools have been updated, false otherwise.
 	ToResource func(*ciliumv2.CiliumNode, types.IPAMPoolSpec) bool
+
+	// UnreleasableCIDRs optionally returns CIDRs which are allocatable but
+	// cannot be detached by the provider, such as primary interface addresses.
+	UnreleasableCIDRs func(*ciliumv2.CiliumNode) []netip.Prefix
 }
 
 // OperatorStatusAccessors reads and writes the OperatorStatus in the CiliumNode.
@@ -288,6 +292,10 @@ type CIDRReleaseConfig struct {
 	// Delay is how long a CIDR has to stay unused and in excess of what the
 	// node needs before it is released. A zero delay releases it right away.
 	Delay time.Duration
+
+	// MatchOperatorPolicy honors MinAllocate, applies UnreleasableCIDRs,
+	// releases only IPv4 CIDRs, and warns on stalled releases.
+	MatchOperatorPolicy bool
 }
 
 type MultiPoolManagerParams struct {
@@ -687,14 +695,17 @@ func (m *MultiPoolManager) isRestoreFinishedLocked(family Family) bool {
 }
 
 func (m *MultiPoolManager) updateLocalNode(ctx context.Context) error {
+	m.poolsMutex.Lock()
+
+	// Snapshot the node under poolsMutex so release eligibility and watermarks
+	// come from the same CiliumNode update as the pools.
 	curNode := m.getNode()
 	if curNode == nil {
+		m.poolsMutex.Unlock()
 		return nil
 	}
 
 	nodeSynced := m.isNodeSynced()
-
-	m.poolsMutex.Lock()
 
 	newNode := curNode.DeepCopy()
 	requested := []types.IPAMPoolRequest{}
@@ -719,25 +730,16 @@ func (m *MultiPoolManager) updateLocalNode(ctx context.Context) error {
 	for poolName, pool := range m.pools {
 		neededIPs := neededIPsPerPool[poolName]
 
+		m.releaseExcessCIDRsLocked(pool, neededIPs, curNode, now)
+
 		cidrs := []iputil.Prefix{}
 		if v4Pool := pool.v4; v4Pool != nil {
-			if m.cidrRelease.Enabled && m.isRestoreFinishedLocked(IPv4) {
-				// releaseExcessCIDRsMultiPool interprets neededIPs as how many
-				// free addresses must remain after a CIDR is dropped.
-				// Therefore we subtract the number of in-use addresses from neededIPs.
-				freeNeeded4 := max(neededIPs.IPv4Addrs-v4Pool.inUseIPCount(), 0)
-				v4Pool.releaseExcessCIDRsMultiPool(freeNeeded4, now, m.cidrRelease.Delay)
-			}
 			v4CIDRs := v4Pool.inUseCIDRs()
 
 			slices.SortFunc(v4CIDRs, func(a, b iputil.Prefix) int { return a.Prefix.Compare(b.Prefix) })
 			cidrs = append(cidrs, v4CIDRs...)
 		}
 		if v6Pool := pool.v6; v6Pool != nil {
-			if m.cidrRelease.Enabled && m.isRestoreFinishedLocked(IPv6) {
-				freeNeeded6 := max(neededIPs.IPv6Addrs-v6Pool.inUseIPCount(), 0)
-				v6Pool.releaseExcessCIDRsMultiPool(freeNeeded6, now, m.cidrRelease.Delay)
-			}
 			v6CIDRs := v6Pool.inUseCIDRs()
 
 			slices.SortFunc(v6CIDRs, func(a, b iputil.Prefix) int { return a.Prefix.Compare(b.Prefix) })
@@ -869,6 +871,41 @@ func (m *MultiPoolManager) updateLocalNode(ctx context.Context) error {
 	m.localNodeUpdateFn()
 
 	return nil
+}
+
+// cloudIPAMReleaseThreshold mirrors calculateExcessIPs in the operator's
+// nodemanager: keep min-allocate addresses as long as demand stays below it,
+// and demand otherwise. Demand includes pending allocations, which makes
+// this conservative. Do not change Requested: the operator derives usage
+// from requested - preAllocate.
+func cloudIPAMReleaseThreshold(requested int, spec types.IPAMSpec) int {
+	return max(requested, spec.MinAllocate)
+}
+
+func (m *MultiPoolManager) releaseExcessCIDRsLocked(pool *poolPair, needed types.IPAMPoolDemand, node *ciliumv2.CiliumNode, now time.Time) {
+	if !m.cidrRelease.Enabled {
+		return
+	}
+
+	if p := pool.v4; p != nil && m.isRestoreFinishedLocked(IPv4) {
+		retain := needed.IPv4Addrs
+		var unreleasable sets.Set[netip.Prefix]
+		if m.cidrRelease.MatchOperatorPolicy {
+			retain = cloudIPAMReleaseThreshold(retain, node.Spec.IPAM)
+			if m.poolsAccessor.UnreleasableCIDRs != nil {
+				unreleasable = sets.New(m.poolsAccessor.UnreleasableCIDRs(node)...)
+			}
+			p.warnStalledRelease(max(needed.IPv4Addrs-p.inUseIPCount(), 0), now)
+		}
+		// The pool release threshold counts free, not in-use, addresses.
+		freeNeeded := max(retain-p.inUseIPCount(), 0)
+		p.releaseExcessCIDRsMultiPool(freeNeeded, now, m.cidrRelease.Delay, unreleasable)
+	}
+	// Cloud operators only track and release IPv4 CIDRs.
+	if p := pool.v6; p != nil && !m.cidrRelease.MatchOperatorPolicy && m.isRestoreFinishedLocked(IPv6) {
+		freeNeeded := max(needed.IPv6Addrs-p.inUseIPCount(), 0)
+		p.releaseExcessCIDRsMultiPool(freeNeeded, now, m.cidrRelease.Delay, nil)
+	}
 }
 
 func (m *MultiPoolManager) upsertPoolLocked(poolName Pool, cidrs []iputil.Prefix, allowFirstIP, allowLastIP bool) {
