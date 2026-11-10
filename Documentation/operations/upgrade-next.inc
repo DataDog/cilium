@@ -50,6 +50,41 @@ notes carefully below to understand what to do during upgrade.
   ``10.0.0.0/24`` instead), duplicate ``cidrs`` entries, and IPv6 CIDRs with
   uppercase letters. Existing objects that break these rules are rejected the
   next time you edit them, so fix them before you change them.
+* In the ENI and AlibabaCloud IPAM modes, releasing unused IP addresses now
+  also requires the agent option ``--ipam-cloud-release=true`` (Helm value
+  ``ipam.cloudRelease``, default ``false``), in addition to enabling release on
+  the operator. Without it, unused IPs are no longer released, even when the
+  operator's release option is enabled.
+
+  Helm installations with ``eni.enabled=true`` and
+  ``eni.awsReleaseExcessIPs=true`` continue to enable both agent-side and
+  operator-side release automatically. For other Helm installations, set
+  ``ipam.cloudRelease=true`` to enable both.
+
+  If you deploy without Helm and enable release using the operator option
+  ``--aws-release-excess-ips``, ``--alibaba-cloud-release-excess-ips``, or
+  ``--ipam-release-excess-ips``, you must also set
+  ``--ipam-cloud-release=true`` on every agent during the upgrade. Keep the
+  operator's release option enabled.
+
+  The agent now controls the release delay with ``--ipam-cloud-release-delay``
+  (Helm value ``ipam.cloudReleaseDelay``, default ``3m``). For ENI only, move
+  the release delay from the operator to the agent:
+
+  #. Enable agent-side release as described above. Keep the existing operator
+     delay (``--excess-ip-release-delay``, Helm value
+     ``ipam.operator.excessIPReleaseDelay``) during the rolling upgrade. If you
+     changed it from its default of 180 seconds, set the agent's delay to the
+     equivalent duration (for example, ``ipam.cloudReleaseDelay=5m`` for an
+     operator delay of 300 seconds).
+  #. Once all agents run |NEXT_RELEASE|, set the operator option
+     ``--excess-ip-release-delay=0`` (Helm value
+     ``ipam.operator.excessIPReleaseDelay=0``), so that the operator detaches
+     released addresses right away. Otherwise, each release waits out both
+     delays.
+
+  Alibaba Cloud and Azure ignore the operator's ``--excess-ip-release-delay``;
+  configure their release delay only on the agent.
 
 Informational Notes
 ~~~~~~~~~~~~~~~~~~~
@@ -112,6 +147,14 @@ The following options have been introduced in this version of Cilium:
   Operator installs and manages the Kubernetes ``ClusterNetworkPolicy`` CRD. It
   defaults to ``true``. Set it to ``false`` if you prefer to manage the CRD by
   other means.
+* The operator option ``--ipam-release-excess-ips`` and the agent option
+  ``--ipam-cloud-release`` enable releasing excess IP addresses for AWS ENI,
+  Azure and Alibaba Cloud IPAM. Both options must be enabled; the Helm value
+  ``ipam.cloudRelease=true`` enables both.
+* The agent option ``--ipam-cloud-release-delay`` (Helm value
+  ``ipam.cloudReleaseDelay``) controls how long a CIDR must remain unused and
+  in excess before the agent releases it in cloud IPAM modes (ENI, Azure,
+  AlibabaCloud). It defaults to ``3m``.
 
 Changed Options
 ###############
@@ -169,10 +212,10 @@ you may need to take action to migrate to an alternative.
 
 * ``--aws-release-excess-ips``, ``--alibaba-cloud-release-excess-ips`` and the
   Helm value ``eni.awsReleaseExcessIPs`` are deprecated in favor of
-  ``--ipam-release-excess-ips`` and ``ipam.operator.releaseExcessIPs``, and will
-  be removed in v1.22. ``eni.awsReleaseExcessIPs`` now renders
-  ``ipam-release-excess-ips``, so upgrade the chart and the operator image
-  together.
+  ``--ipam-release-excess-ips`` and ``ipam.cloudRelease``, and will
+  be removed in v1.22. When ``eni.enabled=true``, ``eni.awsReleaseExcessIPs``
+  now renders both ``ipam-cloud-release`` and ``ipam-release-excess-ips``, so
+  upgrade the chart together with the agent and operator images.
 
 Removed Options
 ###############
