@@ -450,6 +450,14 @@ func TestPrefixDelegation(t *testing.T) {
 	require.Equal(t, []netip.Prefix{prefix}, released)
 	require.Empty(t, node.GetAttachedCIDRs())
 
+	node.k8sObj.Spec.Azure.DisablePrefixDelegation = new(true)
+	require.False(t, node.IsPrefixDelegated())
+	api.prefixes = 0
+	a.IPv4.AvailableForAllocation = 254 * 16
+	require.NoError(t, node.AllocateIPs(t.Context(), a))
+	require.Zero(t, api.prefixes)
+	require.Equal(t, 254, api.addresses)
+
 	mixed := newCapacityTestNode(t, []*types.AzureInterface{
 		newReleaseTestInterface(releaseTestVMSSNIC, "eth0", "subnet-1", "10.0.0.4",
 			releaseTestAddress("10.0.0.5", types.StateSucceeded)),

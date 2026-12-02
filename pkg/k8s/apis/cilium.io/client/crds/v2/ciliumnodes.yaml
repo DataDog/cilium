@@ -123,6 +123,11 @@ spec:
               azure:
                 description: Azure is the Azure IPAM specific configuration.
                 properties:
+                  disable-prefix-delegation:
+                    description: |-
+                      DisablePrefixDelegation determines whether Azure prefix delegation
+                      should be disabled on this node.
+                    type: boolean
                   interface-name:
                     description: |-
                       InterfaceName is the name of the interface the cilium-operator

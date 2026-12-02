@@ -52,6 +52,13 @@ func (n *Node) requiredInterfaceName() string {
 	return n.k8sObj.Spec.Azure.InterfaceName
 }
 
+func (n *Node) prefixDelegationDisabled() bool {
+	n.mutex.RLock()
+	defer n.mutex.RUnlock()
+	disabled := n.k8sObj.Spec.Azure.DisablePrefixDelegation
+	return disabled != nil && *disabled
+}
+
 func (n *Node) getVMSS() string {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
@@ -324,7 +331,7 @@ func (n *Node) IsPrefixDelegated() bool {
 }
 
 func (n *Node) isPrefixDelegatedLocked() bool {
-	if !n.manager.prefixDelegation {
+	if !n.manager.prefixDelegation || n.prefixDelegationDisabled() {
 		return false
 	}
 	delegated := true

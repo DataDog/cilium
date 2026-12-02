@@ -126,6 +126,13 @@ func (in *AzureSpec) DeepEqual(other *AzureSpec) bool {
 	if in.InterfaceName != other.InterfaceName {
 		return false
 	}
+	if (in.DisablePrefixDelegation == nil) != (other.DisablePrefixDelegation == nil) {
+		return false
+	} else if in.DisablePrefixDelegation != nil {
+		if *in.DisablePrefixDelegation != *other.DisablePrefixDelegation {
+			return false
+		}
+	}
 
 	return true
 }

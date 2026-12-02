@@ -43,6 +43,12 @@ type AzureSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	InterfaceName string `json:"interface-name,omitempty"`
+
+	// DisablePrefixDelegation determines whether Azure prefix delegation
+	// should be disabled on this node.
+	//
+	// +kubebuilder:validation:Optional
+	DisablePrefixDelegation *bool `json:"disable-prefix-delegation,omitempty"`
 }
 
 // AzureStatus is the status of Azure addressing of the node.
