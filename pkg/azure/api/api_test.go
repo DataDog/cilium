@@ -687,6 +687,7 @@ func TestRemoveUnappliedIPConfigurations(t *testing.T) {
 			{Name: new("Cilium-bcdfghjk")},
 			{Name: new("Cilium-vwxz2456")},
 		},
+		isCiliumIPConfiguration,
 	)
 	require.Equal(t, []*armcompute.VirtualMachineScaleSetIPConfiguration{primary, appliedAddress, appliedPrefix, failedUnowned, failedUnownedCiliumPrefix, nil}, kept)
 	require.True(t, isCiliumIPConfigName(generateIpConfigName()))

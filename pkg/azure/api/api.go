@@ -742,6 +742,14 @@ func (c *Client) assignIPConfigurationsVMSS(ctx context.Context, instanceID, vms
 		)
 	}
 
+	if isVMSSInstanceFailed(&result.VirtualMachineScaleSetVM) && slices.ContainsFunc(netIfConfig.Properties.IPConfigurations, isCiliumPrefixIPConfiguration) {
+		nic, err := c.getVMSSInterface(ctx, vmssName, instanceID, interfaceName)
+		if err != nil {
+			return err
+		}
+		netIfConfig.Properties.IPConfigurations = removeUnappliedIPConfigurations(netIfConfig.Properties.IPConfigurations, nic.Properties.IPConfigurations, isCiliumPrefixIPConfiguration)
+	}
+
 	ipConfigurations = append(netIfConfig.Properties.IPConfigurations, ipConfigurations...)
 	netIfConfig.Properties.IPConfigurations = ipConfigurations
 
@@ -877,7 +885,17 @@ func removeVMSSIPConfigurations(configs []*armcompute.VirtualMachineScaleSetIPCo
 	return kept, nil
 }
 
-func removeUnappliedIPConfigurations(configs []*armcompute.VirtualMachineScaleSetIPConfiguration, applied []*armnetwork.InterfaceIPConfiguration) []*armcompute.VirtualMachineScaleSetIPConfiguration {
+func isCiliumIPConfiguration(config *armcompute.VirtualMachineScaleSetIPConfiguration) bool {
+	return config != nil && config.Name != nil && isCiliumIPConfigName(*config.Name) &&
+		(config.Properties == nil || config.Properties.Primary == nil || !*config.Properties.Primary)
+}
+
+func isCiliumPrefixIPConfiguration(config *armcompute.VirtualMachineScaleSetIPConfiguration) bool {
+	return isCiliumIPConfiguration(config) && config.Properties != nil && config.Properties.PrivateIPAddressPrefixLength != nil &&
+		*config.Properties.PrivateIPAddressPrefixLength == types.PrefixLengthIPv4
+}
+
+func removeUnappliedIPConfigurations(configs []*armcompute.VirtualMachineScaleSetIPConfiguration, applied []*armnetwork.InterfaceIPConfiguration, owned func(*armcompute.VirtualMachineScaleSetIPConfiguration) bool) []*armcompute.VirtualMachineScaleSetIPConfiguration {
 	names := make(map[string]struct{}, len(applied))
 	for _, config := range applied {
 		if config != nil && config.Name != nil {
@@ -886,7 +904,7 @@ func removeUnappliedIPConfigurations(configs []*armcompute.VirtualMachineScaleSe
 	}
 	kept := make([]*armcompute.VirtualMachineScaleSetIPConfiguration, 0, len(configs))
 	for _, config := range configs {
-		if config != nil && config.Name != nil && isCiliumIPConfigName(*config.Name) && (config.Properties == nil || config.Properties.Primary == nil || !*config.Properties.Primary) {
+		if owned(config) {
 			if _, ok := names[*config.Name]; !ok {
 				continue
 			}
@@ -899,6 +917,19 @@ func removeUnappliedIPConfigurations(configs []*armcompute.VirtualMachineScaleSe
 func isVMSSInstanceFailed(vm *armcompute.VirtualMachineScaleSetVM) bool {
 	return vm.Properties != nil && vm.Properties.ProvisioningState != nil &&
 		strings.EqualFold(*vm.Properties.ProvisioningState, "Failed")
+}
+
+func (c *Client) getVMSSInterface(ctx context.Context, vmssName, instanceID, interfaceName string) (*armnetwork.Interface, error) {
+	nics, err := c.listVirtualMachineScaleSetVMNetworkInterfaces(ctx, vmssName, instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list interfaces of VM %s in VMSS %s: %w", instanceID, vmssName, err)
+	}
+	for _, nic := range nics {
+		if nic != nil && nic.Name != nil && *nic.Name == interfaceName && nic.Properties != nil {
+			return nic, nil
+		}
+	}
+	return nil, fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
 }
 
 func (c *Client) RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, interfaceName string) error {
@@ -943,7 +974,7 @@ func (c *Client) RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceI
 		return fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
 	}
 
-	kept := removeUnappliedIPConfigurations(netIfConfig.Properties.IPConfigurations, nic.Properties.IPConfigurations)
+	kept := removeUnappliedIPConfigurations(netIfConfig.Properties.IPConfigurations, nic.Properties.IPConfigurations, isCiliumIPConfiguration)
 	if len(kept) == len(netIfConfig.Properties.IPConfigurations) {
 		return nil
 	}
