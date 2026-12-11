@@ -37,8 +37,6 @@ type Node struct {
 
 	// vmss is the Azure VM Scale Set the node belongs to (optional)
 	vmss string
-
-	prefixFailed bool
 }
 
 // UpdatedNode is called when an update to the CiliumNode is received.
@@ -59,12 +57,6 @@ func (n *Node) prefixDelegationDisabled() bool {
 	defer n.mutex.RUnlock()
 	disabled := n.k8sObj.Spec.Azure.DisablePrefixDelegation
 	return disabled != nil && *disabled
-}
-
-func (n *Node) prefixAllocationFailed() bool {
-	n.mutex.RLock()
-	defer n.mutex.RUnlock()
-	return n.prefixFailed
 }
 
 func (n *Node) getVMSS() string {
@@ -199,8 +191,7 @@ func (n *Node) AllocateIPs(ctx context.Context, a *nodemanager.AllocationAction)
 
 	vmss := iface.GetVMScaleSetName()
 	slots, _ := isAvailableInterface("", iface, n.manager.usePrimary, false, n.manager.logger)
-	prefixDelegated := n.IsPrefixDelegated()
-	if prefixDelegated && !n.prefixAllocationFailed() {
+	if n.IsPrefixDelegated() {
 		prefixes := iputil.PrefixCeil(a.IPv4.AvailableForAllocation, types.PrefixSizeIPv4)
 		var err error
 		if vmss == "" {
@@ -216,12 +207,6 @@ func (n *Node) AllocateIPs(ctx context.Context, a *nodemanager.AllocationAction)
 			logfields.Error, err,
 			logfields.InstanceID, n.instanceID,
 		)
-		n.mutex.Lock()
-		n.prefixFailed = true
-		n.mutex.Unlock()
-	}
-	if prefixDelegated {
-		a.IPv4.AvailableForAllocation = 1
 	}
 	a.IPv4.AvailableForAllocation = min(a.IPv4.AvailableForAllocation, slots)
 	if vmss == "" {

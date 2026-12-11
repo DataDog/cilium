@@ -448,12 +448,12 @@ func TestPrefixDelegation(t *testing.T) {
 
 	api.prefixErr = errors.New("prefix allocation failed")
 	require.NoError(t, node.AllocateIPs(t.Context(), a))
-	require.Equal(t, 1, api.addresses)
+	require.Equal(t, 100, api.addresses)
 
 	api.prefixes, api.addresses = 0, 0
 	require.NoError(t, node.AllocateIPs(t.Context(), a))
-	require.Zero(t, api.prefixes)
-	require.Equal(t, 1, api.addresses)
+	require.Equal(t, 7, api.prefixes)
+	require.Equal(t, 100, api.addresses)
 
 	actions := node.PrepareCIDRRelease([]netip.Prefix{prefix})
 	require.Len(t, actions, 1)
