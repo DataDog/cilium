@@ -718,7 +718,7 @@ func (c *Client) AssignPrivateIpAddressesVMSS(ctx context.Context, instanceID, v
 		return fmt.Errorf("unable to update virtualMachineScaleSetVMs: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err = poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("error while waiting for virtualMachineScaleSetVMs Update to complete: %w", err)
 	}
 
@@ -774,7 +774,7 @@ func (c *Client) AssignPrivateIpAddressesVM(ctx context.Context, subnetID, inter
 		return fmt.Errorf("unable to update interface %s: %w", interfaceName, err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err = poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("error while waiting for interface CreateOrUpdate to complete for %s: %w", interfaceName, err)
 	}
 
