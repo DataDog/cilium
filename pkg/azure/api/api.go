@@ -368,7 +368,7 @@ func parseInterface(logger *slog.Logger, iface *armnetwork.Interface, subnets ip
 				}
 			}
 
-			parsedIP, err := netip.ParseAddr(*ip.Properties.PrivateIPAddress)
+			cidr, err := parseIPConfigurationCIDR(ip.Properties)
 			if err != nil {
 				logger.Warn(
 					"Ignoring IP configuration with unparseable PrivateIPAddress",
@@ -378,6 +378,15 @@ func parseInterface(logger *slog.Logger, iface *armnetwork.Interface, subnets ip
 				)
 				continue
 			}
+			if !cidr.IsSingleIP() {
+				prefix := types.AzurePrefix{CIDR: iputil.PrefixFrom(cidr)}
+				if ip.Properties.ProvisioningState != nil {
+					prefix.State = strings.ToLower(string(*ip.Properties.ProvisioningState))
+				}
+				i.Prefixes = append(i.Prefixes, prefix)
+				continue
+			}
+			parsedIP := cidr.Addr()
 			isPrimary := ip.Properties.Primary != nil && *ip.Properties.Primary
 			if isPrimary {
 				i.IP = iputil.AddrFrom(parsedIP)
@@ -395,6 +404,26 @@ func parseInterface(logger *slog.Logger, iface *armnetwork.Interface, subnets ip
 	}
 
 	return
+}
+
+func parseIPConfigurationCIDR(props *armnetwork.InterfaceIPConfigurationPropertiesFormat) (netip.Prefix, error) {
+	if strings.Contains(*props.PrivateIPAddress, "/") {
+		prefix, err := netip.ParsePrefix(*props.PrivateIPAddress)
+		return prefix.Masked(), err
+	}
+	addr, err := netip.ParseAddr(*props.PrivateIPAddress)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	bits := addr.BitLen()
+	if props.PrivateIPAddressPrefixLength != nil {
+		bits = int(*props.PrivateIPAddressPrefixLength)
+	}
+	prefix := netip.PrefixFrom(addr, bits)
+	if !prefix.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("invalid prefix length %d for %s", bits, addr)
+	}
+	return prefix.Masked(), nil
 }
 
 // deriveGatewayIP finds the default gateway for a given Azure subnet.
@@ -635,12 +664,31 @@ func (c *Client) GetSubnetsByIDs(ctx context.Context, subnetIDs []string) (ipamT
 	return subnets, nil
 }
 
+const (
+	ipConfigNamePrefix    = "Cilium-"
+	ipConfigNameSuffixLen = 8
+	ipConfigNameAlphabet  = "bcdfghjklmnpqrstvwxz2456789"
+)
+
 func generateIpConfigName() string {
-	return "Cilium-" + rand.String(8)
+	return ipConfigNamePrefix + rand.String(ipConfigNameSuffixLen)
+}
+
+func isCiliumIPConfigName(name string) bool {
+	suffix, ok := strings.CutPrefix(name, ipConfigNamePrefix)
+	return ok && len(suffix) == ipConfigNameSuffixLen && strings.Trim(suffix, ipConfigNameAlphabet) == ""
 }
 
 // AssignPrivateIpAddressesVMSS assign a private IP to an interface attached to a VMSS instance
 func (c *Client) AssignPrivateIpAddressesVMSS(ctx context.Context, instanceID, vmssName, subnetID, interfaceName string, addresses int) error {
+	return c.assignIPConfigurationsVMSS(ctx, instanceID, vmssName, subnetID, interfaceName, addresses, nil)
+}
+
+func (c *Client) AssignPrivateIpPrefixesVMSS(ctx context.Context, instanceID, vmssName, subnetID, interfaceName string, prefixes int) error {
+	return c.assignIPConfigurationsVMSS(ctx, instanceID, vmssName, subnetID, interfaceName, prefixes, new(int32(types.PrefixLengthIPv4)))
+}
+
+func (c *Client) assignIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, subnetID, interfaceName string, count int, prefixLength *int32) error {
 	var netIfConfig *armcompute.VirtualMachineScaleSetNetworkConfiguration
 
 	vmssGetOptions := &armcompute.VirtualMachineScaleSetVMsClientGetOptions{
@@ -679,18 +727,27 @@ func (c *Client) AssignPrivateIpAddressesVMSS(ctx context.Context, instanceID, v
 		appSecurityGroups = ipConfigs[0].Properties.ApplicationSecurityGroups
 	}
 
-	ipConfigurations := make([]*armcompute.VirtualMachineScaleSetIPConfiguration, 0, addresses)
-	for range addresses {
+	ipConfigurations := make([]*armcompute.VirtualMachineScaleSetIPConfiguration, 0, count)
+	for range count {
 		ipConfigurations = append(ipConfigurations,
 			&armcompute.VirtualMachineScaleSetIPConfiguration{
 				Name: new(generateIpConfigName()),
 				Properties: &armcompute.VirtualMachineScaleSetIPConfigurationProperties{
-					ApplicationSecurityGroups: appSecurityGroups,
-					PrivateIPAddressVersion:   new(armcompute.IPVersionIPv4),
-					Subnet:                    &armcompute.APIEntityReference{ID: new(subnetID)},
+					ApplicationSecurityGroups:    appSecurityGroups,
+					PrivateIPAddressPrefixLength: prefixLength,
+					PrivateIPAddressVersion:      new(armcompute.IPVersionIPv4),
+					Subnet:                       &armcompute.APIEntityReference{ID: new(subnetID)},
 				},
 			},
 		)
+	}
+
+	if isVMSSInstanceFailed(&result.VirtualMachineScaleSetVM) && slices.ContainsFunc(netIfConfig.Properties.IPConfigurations, isCiliumPrefixIPConfiguration) {
+		nic, err := c.getVMSSInterface(ctx, vmssName, instanceID, interfaceName)
+		if err != nil {
+			return err
+		}
+		netIfConfig.Properties.IPConfigurations = removeUnappliedIPConfigurations(netIfConfig.Properties.IPConfigurations, nic.Properties.IPConfigurations, isCiliumPrefixIPConfiguration)
 	}
 
 	ipConfigurations = append(netIfConfig.Properties.IPConfigurations, ipConfigurations...)
@@ -718,7 +775,7 @@ func (c *Client) AssignPrivateIpAddressesVMSS(ctx context.Context, instanceID, v
 		return fmt.Errorf("unable to update virtualMachineScaleSetVMs: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err = poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("error while waiting for virtualMachineScaleSetVMs Update to complete: %w", err)
 	}
 
@@ -727,6 +784,14 @@ func (c *Client) AssignPrivateIpAddressesVMSS(ctx context.Context, instanceID, v
 
 // AssignPrivateIpAddressesVM assign a private IP to an interface attached to a standalone instance
 func (c *Client) AssignPrivateIpAddressesVM(ctx context.Context, subnetID, interfaceName string, addresses int) error {
+	return c.assignIPConfigurationsVM(ctx, subnetID, interfaceName, addresses, nil)
+}
+
+func (c *Client) AssignPrivateIpPrefixesVM(ctx context.Context, subnetID, interfaceName string, prefixes int) error {
+	return c.assignIPConfigurationsVM(ctx, subnetID, interfaceName, prefixes, new(int32(types.PrefixLengthIPv4)))
+}
+
+func (c *Client) assignIPConfigurationsVM(ctx context.Context, subnetID, interfaceName string, count int, prefixLength *int32) error {
 	c.limiter.Limit(ctx, interfacesGet)
 	sinceStart := spanstat.Start()
 
@@ -745,13 +810,14 @@ func (c *Client) AssignPrivateIpAddressesVM(ctx context.Context, subnetID, inter
 		appSecurityGroups = ipConfigs[0].Properties.ApplicationSecurityGroups
 	}
 
-	ipConfigurations := make([]*armnetwork.InterfaceIPConfiguration, 0, addresses)
-	for range addresses {
+	ipConfigurations := make([]*armnetwork.InterfaceIPConfiguration, 0, count)
+	for range count {
 		ipConfigurations = append(ipConfigurations, &armnetwork.InterfaceIPConfiguration{
 			Name: new(generateIpConfigName()),
 			Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
-				ApplicationSecurityGroups: appSecurityGroups,
-				PrivateIPAllocationMethod: new(armnetwork.IPAllocationMethodDynamic),
+				ApplicationSecurityGroups:    appSecurityGroups,
+				PrivateIPAddressPrefixLength: prefixLength,
+				PrivateIPAllocationMethod:    new(armnetwork.IPAllocationMethodDynamic),
 				Subnet: &armnetwork.Subnet{
 					ID: new(subnetID),
 				},
@@ -774,27 +840,27 @@ func (c *Client) AssignPrivateIpAddressesVM(ctx context.Context, subnetID, inter
 		return fmt.Errorf("unable to update interface %s: %w", interfaceName, err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err = poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("error while waiting for interface CreateOrUpdate to complete for %s: %w", interfaceName, err)
 	}
 
 	return nil
 }
 
-func removeInterfaceIPConfigurations(configs []*armnetwork.InterfaceIPConfiguration, addresses []netip.Addr) (kept []*armnetwork.InterfaceIPConfiguration, removed []string, err error) {
+func removeInterfaceIPConfigurations(configs []*armnetwork.InterfaceIPConfiguration, cidrs []netip.Prefix) (kept []*armnetwork.InterfaceIPConfiguration, removed []string, err error) {
 	kept = make([]*armnetwork.InterfaceIPConfiguration, 0, len(configs))
 	for _, config := range configs {
 		if config == nil || config.Properties == nil || config.Properties.PrivateIPAddress == nil {
 			kept = append(kept, config)
 			continue
 		}
-		addr, parseErr := netip.ParseAddr(*config.Properties.PrivateIPAddress)
-		if parseErr != nil || !slices.Contains(addresses, addr) {
+		cidr, parseErr := parseIPConfigurationCIDR(config.Properties)
+		if parseErr != nil || !slices.Contains(cidrs, cidr) {
 			kept = append(kept, config)
 			continue
 		}
 		if config.Name == nil {
-			return nil, nil, fmt.Errorf("IP configuration with address %s has no name", addr)
+			return nil, nil, fmt.Errorf("IP configuration with address %s has no name", cidr)
 		}
 		removed = append(removed, *config.Name)
 	}
@@ -819,7 +885,54 @@ func removeVMSSIPConfigurations(configs []*armcompute.VirtualMachineScaleSetIPCo
 	return kept, nil
 }
 
-func (c *Client) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName string, addresses []netip.Addr) error {
+func isCiliumIPConfiguration(config *armcompute.VirtualMachineScaleSetIPConfiguration) bool {
+	return config != nil && config.Name != nil && isCiliumIPConfigName(*config.Name) &&
+		(config.Properties == nil || config.Properties.Primary == nil || !*config.Properties.Primary)
+}
+
+func isCiliumPrefixIPConfiguration(config *armcompute.VirtualMachineScaleSetIPConfiguration) bool {
+	return isCiliumIPConfiguration(config) && config.Properties != nil && config.Properties.PrivateIPAddressPrefixLength != nil &&
+		*config.Properties.PrivateIPAddressPrefixLength == types.PrefixLengthIPv4
+}
+
+func removeUnappliedIPConfigurations(configs []*armcompute.VirtualMachineScaleSetIPConfiguration, applied []*armnetwork.InterfaceIPConfiguration, owned func(*armcompute.VirtualMachineScaleSetIPConfiguration) bool) []*armcompute.VirtualMachineScaleSetIPConfiguration {
+	names := make(map[string]struct{}, len(applied))
+	for _, config := range applied {
+		if config != nil && config.Name != nil {
+			names[*config.Name] = struct{}{}
+		}
+	}
+	kept := make([]*armcompute.VirtualMachineScaleSetIPConfiguration, 0, len(configs))
+	for _, config := range configs {
+		if owned(config) {
+			if _, ok := names[*config.Name]; !ok {
+				continue
+			}
+		}
+		kept = append(kept, config)
+	}
+	return kept
+}
+
+func isVMSSInstanceFailed(vm *armcompute.VirtualMachineScaleSetVM) bool {
+	return vm.Properties != nil && vm.Properties.ProvisioningState != nil &&
+		strings.EqualFold(*vm.Properties.ProvisioningState, "Failed")
+}
+
+func (c *Client) getVMSSInterface(ctx context.Context, vmssName, instanceID, interfaceName string) (*armnetwork.Interface, error) {
+	nics, err := c.listVirtualMachineScaleSetVMNetworkInterfaces(ctx, vmssName, instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list interfaces of VM %s in VMSS %s: %w", instanceID, vmssName, err)
+	}
+	for _, nic := range nics {
+		if nic != nil && nic.Name != nil && *nic.Name == interfaceName && nic.Properties != nil {
+			return nic, nil
+		}
+	}
+	return nil, fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
+}
+
+func (c *Client) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName string, cidrs []netip.Prefix) error {
 	c.limiter.Limit(ctx, interfacesGet)
 	sinceStart := spanstat.Start()
 
@@ -833,7 +946,7 @@ func (c *Client) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName
 		return fmt.Errorf("interface %s has no properties", interfaceName)
 	}
 
-	kept, removed, err := removeInterfaceIPConfigurations(iface.Properties.IPConfigurations, addresses)
+	kept, removed, err := removeInterfaceIPConfigurations(iface.Properties.IPConfigurations, cidrs)
 	if err != nil {
 		return fmt.Errorf("unable to release IP addresses from interface %s: %w", interfaceName, err)
 	}
@@ -860,7 +973,7 @@ func (c *Client) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName
 	return nil
 }
 
-func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID, vmssName, interfaceName string, addresses []netip.Addr) error {
+func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID, vmssName, interfaceName string, cidrs []netip.Prefix) error {
 	vmssGetOptions := &armcompute.VirtualMachineScaleSetVMsClientGetOptions{
 		Expand: new(armcompute.InstanceViewTypesInstanceView),
 	}
@@ -875,23 +988,12 @@ func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID,
 		return fmt.Errorf("failed to get VM %s from VMSS %s: %w", instanceID, vmssName, err)
 	}
 
-	nics, err := c.listVirtualMachineScaleSetVMNetworkInterfaces(ctx, vmssName, instanceID)
+	nic, err := c.getVMSSInterface(ctx, vmssName, instanceID, interfaceName)
 	if err != nil {
-		return fmt.Errorf("failed to list interfaces of VM %s in VMSS %s: %w", instanceID, vmssName, err)
+		return err
 	}
 
-	var nic *armnetwork.Interface
-	for _, n := range nics {
-		if n != nil && n.Name != nil && *n.Name == interfaceName && n.Properties != nil {
-			nic = n
-			break
-		}
-	}
-	if nic == nil {
-		return fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
-	}
-
-	_, names, err := removeInterfaceIPConfigurations(nic.Properties.IPConfigurations, addresses)
+	_, names, err := removeInterfaceIPConfigurations(nic.Properties.IPConfigurations, cidrs)
 	if err != nil {
 		return fmt.Errorf("unable to release IP addresses from interface %s: %w", interfaceName, err)
 	}
@@ -912,7 +1014,11 @@ func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID,
 		return fmt.Errorf("interface %s does not exist in VM model %s", interfaceName, instanceID)
 	}
 
-	kept, err := removeVMSSIPConfigurations(netIfConfig.Properties.IPConfigurations, names)
+	configs := netIfConfig.Properties.IPConfigurations
+	if isVMSSInstanceFailed(&result.VirtualMachineScaleSetVM) {
+		configs = removeUnappliedIPConfigurations(configs, nic.Properties.IPConfigurations, isCiliumIPConfiguration)
+	}
+	kept, err := removeVMSSIPConfigurations(configs, names)
 	if err != nil {
 		return fmt.Errorf("unable to release IP addresses from interface %s: %w", interfaceName, err)
 	}
