@@ -399,13 +399,6 @@ type prefixRecordingAPI struct {
 	prefixes  int
 	addresses int
 	prefixErr error
-	removeErr error
-	removed   int
-}
-
-func (a *prefixRecordingAPI) RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, interfaceName string) error {
-	a.removed++
-	return a.removeErr
 }
 
 func (a *prefixRecordingAPI) AssignPrivateIpPrefixesVMSS(ctx context.Context, instanceID, vmssName, subnetID, interfaceName string, prefixes int) error {
@@ -457,10 +450,8 @@ func TestPrefixDelegation(t *testing.T) {
 
 	actions := node.PrepareCIDRRelease([]netip.Prefix{prefix})
 	require.Len(t, actions, 1)
-	api.removeErr = errors.New("remove failed")
 	released, err := node.ReleaseCIDRs(t.Context(), actions[0])
 	require.NoError(t, err)
-	require.Equal(t, 1, api.removed)
 	require.Equal(t, []netip.Prefix{prefix}, released)
 	require.Empty(t, node.GetAttachedCIDRs())
 

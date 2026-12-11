@@ -224,10 +224,6 @@ func (a *API) AssignPrivateIpPrefixesVMSS(ctx context.Context, vmName, vmssName,
 	return nil
 }
 
-func (a *API) RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, interfaceName string) error {
-	return nil
-}
-
 func (a *API) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName string, cidrs []netip.Prefix) error {
 	a.rateLimit()
 	a.delaySim.Delay(UnassignPrivateIpAddressesVM)

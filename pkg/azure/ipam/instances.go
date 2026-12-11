@@ -45,7 +45,6 @@ type AzureAPI interface {
 	ParseInterfacesIntoInstance(networkInterfaces []*armnetwork.Interface, subnets ipamTypes.SubnetMap) *ipamTypes.Instance
 	UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName string, cidrs []netip.Prefix) error
 	UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID, vmssName, interfaceName string, cidrs []netip.Prefix) error
-	RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, interfaceName string) error
 }
 
 // InstancesManager maintains the list of instances. It must be kept up to date
