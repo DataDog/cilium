@@ -932,76 +932,6 @@ func (c *Client) getVMSSInterface(ctx context.Context, vmssName, instanceID, int
 	return nil, fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
 }
 
-func (c *Client) RemoveFailedIPConfigurationsVMSS(ctx context.Context, instanceID, vmssName, interfaceName string) error {
-	c.limiter.Limit(ctx, virtualMachineScaleSetVMsGet)
-	sinceStart := spanstat.Start()
-
-	result, err := c.virtualMachineScaleSetVMs.Get(ctx, c.resourceGroup, vmssName, instanceID, nil)
-
-	c.metricsAPI.ObserveAPICall(virtualMachineScaleSetVMsGet, deriveStatus(err), sinceStart.Seconds())
-	if err != nil {
-		return fmt.Errorf("failed to get VM %s from VMSS %s: %w", instanceID, vmssName, err)
-	}
-	if !isVMSSInstanceFailed(&result.VirtualMachineScaleSetVM) {
-		return nil
-	}
-
-	var netIfConfig *armcompute.VirtualMachineScaleSetNetworkConfiguration
-	if result.Properties.NetworkProfileConfiguration != nil {
-		for _, networkInterfaceConfiguration := range result.Properties.NetworkProfileConfiguration.NetworkInterfaceConfigurations {
-			if networkInterfaceConfiguration != nil && networkInterfaceConfiguration.Name != nil && *networkInterfaceConfiguration.Name == interfaceName {
-				netIfConfig = networkInterfaceConfiguration
-				break
-			}
-		}
-	}
-	if netIfConfig == nil || netIfConfig.Properties == nil {
-		return fmt.Errorf("interface %s does not exist in VM model %s", interfaceName, instanceID)
-	}
-
-	nics, err := c.listVirtualMachineScaleSetVMNetworkInterfaces(ctx, vmssName, instanceID)
-	if err != nil {
-		return fmt.Errorf("failed to list interfaces of VM %s in VMSS %s: %w", instanceID, vmssName, err)
-	}
-	var nic *armnetwork.Interface
-	for _, n := range nics {
-		if n != nil && n.Name != nil && *n.Name == interfaceName && n.Properties != nil {
-			nic = n
-			break
-		}
-	}
-	if nic == nil {
-		return fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
-	}
-
-	kept := removeUnappliedIPConfigurations(netIfConfig.Properties.IPConfigurations, nic.Properties.IPConfigurations, isCiliumIPConfiguration)
-	if len(kept) == len(netIfConfig.Properties.IPConfigurations) {
-		return nil
-	}
-	netIfConfig.Properties.IPConfigurations = kept
-
-	if result.Properties.StorageProfile != nil {
-		result.Properties.StorageProfile.ImageReference = nil
-	}
-
-	c.limiter.Limit(ctx, virtualMachineScaleSetVMsUpdate)
-	sinceStart = spanstat.Start()
-
-	poller, err := c.virtualMachineScaleSetVMs.BeginUpdate(ctx, c.resourceGroup, vmssName, instanceID, result.VirtualMachineScaleSetVM, nil)
-	if err != nil {
-		c.metricsAPI.ObserveAPICall(virtualMachineScaleSetVMsUpdate, deriveStatus(err), sinceStart.Seconds())
-		return fmt.Errorf("unable to update virtualMachineScaleSetVMs: %w", err)
-	}
-
-	_, err = poller.PollUntilDone(ctx, nil)
-	c.metricsAPI.ObserveAPICall(virtualMachineScaleSetVMsUpdate, deriveStatus(err), sinceStart.Seconds())
-	if err != nil {
-		return fmt.Errorf("error while waiting for virtualMachineScaleSetVMs Update to complete: %w", err)
-	}
-
-	return nil
-}
-
 func (c *Client) UnassignPrivateIpAddressesVM(ctx context.Context, interfaceName string, cidrs []netip.Prefix) error {
 	c.limiter.Limit(ctx, interfacesGet)
 	sinceStart := spanstat.Start()
@@ -1058,20 +988,9 @@ func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID,
 		return fmt.Errorf("failed to get VM %s from VMSS %s: %w", instanceID, vmssName, err)
 	}
 
-	nics, err := c.listVirtualMachineScaleSetVMNetworkInterfaces(ctx, vmssName, instanceID)
+	nic, err := c.getVMSSInterface(ctx, vmssName, instanceID, interfaceName)
 	if err != nil {
-		return fmt.Errorf("failed to list interfaces of VM %s in VMSS %s: %w", instanceID, vmssName, err)
-	}
-
-	var nic *armnetwork.Interface
-	for _, n := range nics {
-		if n != nil && n.Name != nil && *n.Name == interfaceName && n.Properties != nil {
-			nic = n
-			break
-		}
-	}
-	if nic == nil {
-		return fmt.Errorf("interface %s does not exist in VM %s", interfaceName, instanceID)
+		return err
 	}
 
 	_, names, err := removeInterfaceIPConfigurations(nic.Properties.IPConfigurations, cidrs)
@@ -1095,7 +1014,11 @@ func (c *Client) UnassignPrivateIpAddressesVMSS(ctx context.Context, instanceID,
 		return fmt.Errorf("interface %s does not exist in VM model %s", interfaceName, instanceID)
 	}
 
-	kept, err := removeVMSSIPConfigurations(netIfConfig.Properties.IPConfigurations, names)
+	configs := netIfConfig.Properties.IPConfigurations
+	if isVMSSInstanceFailed(&result.VirtualMachineScaleSetVM) {
+		configs = removeUnappliedIPConfigurations(configs, nic.Properties.IPConfigurations, isCiliumIPConfiguration)
+	}
+	kept, err := removeVMSSIPConfigurations(configs, names)
 	if err != nil {
 		return fmt.Errorf("unable to release IP addresses from interface %s: %w", interfaceName, err)
 	}

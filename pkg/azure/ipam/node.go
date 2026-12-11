@@ -441,13 +441,6 @@ func (n *Node) ReleaseCIDRs(ctx context.Context, r *nodemanager.ReleaseAction) (
 	if vmss == "" {
 		err = n.manager.api.UnassignPrivateIpAddressesVM(ctx, iface.Name, r.CIDRsToRelease)
 	} else {
-		if err := n.manager.api.RemoveFailedIPConfigurationsVMSS(ctx, iface.GetVMID(), vmss, iface.Name); err != nil {
-			n.manager.logger.Warn(
-				"Unable to remove failed IP configurations",
-				logfields.Error, err,
-				logfields.InstanceID, n.instanceID,
-			)
-		}
 		err = n.manager.api.UnassignPrivateIpAddressesVMSS(ctx, iface.GetVMID(), vmss, iface.Name, r.CIDRsToRelease)
 	}
 	if err != nil {
