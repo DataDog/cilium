@@ -405,7 +405,16 @@ If a prefix assignment fails for any reason, including errors reading the
 network interface or waiting for its update to complete, and the interface
 has free IP configuration slots, the operator logs a warning and attempts to
 allocate individual ``/32`` addresses for the same request instead, limited
-to those free slots. This fallback allocation can also fail.
+to those free slots. This fallback allocation can also fail. The failure is
+not remembered: each allocation cycle checks the conditions above again. A
+node whose interfaces still have prefixes tries a prefix first, while a node
+whose fallback added individual addresses to an interface without prefixes
+stops using prefix delegation.
+
+On a VMSS instance whose provisioning state is ``Failed``, an assignment
+first removes from the instance model the ``/28`` IP configurations that
+Cilium created and that are not on the network interface, so that a
+rejected prefix is not submitted again with the new IP configurations.
 
 Static Public IP Allocation
 ----------------------------

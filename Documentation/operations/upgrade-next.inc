@@ -140,6 +140,16 @@ The following options have been introduced in this version of Cilium:
 * The ``cni.checkHostPortConflict`` Helm value (``--cni-check-host-port-conflict`` agent flag)
   controls whether Cilium checks whether a Pod HostPort conflicts with an existing
   listener in the host network namespace. Defaults to ``true``.
+* The operator option ``--azure-enable-prefix-delegation`` (Helm value
+  ``azure.enablePrefixDelegation``) makes the operator assign ``/28`` IPv4
+  prefixes to Azure network interfaces instead of individual addresses. It is
+  disabled by default. The agent option ``--azure-disable-prefix-delegation``
+  (Helm value ``azure.nodeSpec.disablePrefixDelegation``) opts a node out.
+  Upgrade the agents on all nodes before enabling the operator option, since
+  earlier agents cannot allocate pod IPs from prefixes. Earlier Cilium versions
+  handle only individual addresses, so before rolling back, disable the
+  operator option and move workloads off nodes that have prefixes attached.
+  See :ref:`ipam_azure_prefix_delegation`.
 
 Changed Options
 ###############
