@@ -444,9 +444,18 @@ func TestPrefixDelegation(t *testing.T) {
 	require.Equal(t, 100, api.addresses)
 
 	api.prefixes, api.addresses = 0, 0
+	a.IPv4.AvailableForAllocation = 300
+	require.NoError(t, node.AllocateIPs(t.Context(), a))
+	require.Equal(t, 19, api.prefixes)
+	require.Equal(t, 254, api.addresses)
+
+	api.prefixErr = nil
+	api.prefixes, api.addresses = 0, 0
+	a.IPv4.AvailableForAllocation = 100
+	require.True(t, node.IsPrefixDelegated())
 	require.NoError(t, node.AllocateIPs(t.Context(), a))
 	require.Equal(t, 7, api.prefixes)
-	require.Equal(t, 100, api.addresses)
+	require.Zero(t, api.addresses)
 
 	actions := node.PrepareCIDRRelease([]netip.Prefix{prefix})
 	require.Len(t, actions, 1)
@@ -469,6 +478,12 @@ func TestPrefixDelegation(t *testing.T) {
 	}, false)
 	mixed.manager.prefixDelegation = true
 	require.False(t, mixed.IsPrefixDelegated())
+
+	fallback := newReleaseTestInterface(releaseTestVMSSNIC, "eth0", "subnet-1", "10.0.0.4",
+		releaseTestAddress("10.0.0.5", types.StateSucceeded))
+	fallback.Prefixes = iface.Prefixes
+	mixed.manager.instances.Update("vm1", fallback)
+	require.True(t, mixed.IsPrefixDelegated())
 }
 
 func TestPrefixDelegationIgnoresFailedEntries(t *testing.T) {
