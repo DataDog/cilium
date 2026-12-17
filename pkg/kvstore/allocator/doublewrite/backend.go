@@ -168,6 +168,9 @@ func (d *doubleWriteBackend) AcquireReference(ctx context.Context, id idpool.ID,
 			)
 		}
 	}
+	if !d.readFromKVStore {
+		return d.acquireKVStoreReferenceReadFromCRD(ctx, id, key, lock, crdErr)
+	}
 	kvStoreErr := d.kvstoreBackend.AcquireReference(ctx, id, key, lock)
 	if kvStoreErr != nil {
 		d.logger.Error("KVStore backend failed to acquire reference with lock",
@@ -176,10 +179,44 @@ func (d *doubleWriteBackend) AcquireReference(ctx context.Context, id idpool.ID,
 			logfields.Key, key,
 		)
 	}
-	if d.readFromKVStore {
-		return kvStoreErr
+	return kvStoreErr
+}
+
+// acquireKVStoreReferenceReadFromCRD mirrors a CRD reference into the kvstore
+// when identities are read from CRDs.
+//
+// The CRD may still exist after the kvstore GC removed its master key, because
+// CiliumIdentities are kept around for the heartbeat timeout and as long as any
+// CiliumEndpoint references them. kvstoreBackend.AcquireReference only creates
+// this node's value key, so reusing such an identity would leave kvstore readers
+// (agents still in doublewrite-readkvstore mode, remote clusters) unable to
+// resolve it until the next local key sync. Recreate the master key here, with
+// the same create-only semantics the local key sync uses.
+func (d *doubleWriteBackend) acquireKVStoreReferenceReadFromCRD(ctx context.Context, id idpool.ID, key allocator.AllocatorKey, lock kvstore.KVLocker, crdErr error) error {
+	if crdErr != nil {
+		// The allocator gives up the reference when this fails, so don't publish
+		// it in the kvstore either.
+		return crdErr
 	}
-	return crdErr
+
+	if err := d.kvstoreBackend.UpdateKeyIfLocked(ctx, id, key, false, lock); err != nil {
+		d.logger.Error("KVStore backend failed to ensure identity while acquiring reference with lock",
+			logfields.Error, err,
+			logfields.Identity, id,
+			logfields.Key, key,
+		)
+		// UpdateKeyIfLocked bails out before writing the value key if the
+		// master key write fails. Still record this node's reference, as
+		// before, so an existing master key isn't garbage collected.
+		if err := d.kvstoreBackend.AcquireReference(ctx, id, key, lock); err != nil {
+			d.logger.Error("KVStore backend failed to acquire reference with lock",
+				logfields.Error, err,
+				logfields.Identity, id,
+				logfields.Key, key,
+			)
+		}
+	}
+	return nil
 }
 
 func (d *doubleWriteBackend) RunLocksGC(ctx context.Context, staleKeysPrevRound map[string]kvstore.Value) (map[string]kvstore.Value, error) {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cilium/hive/hivetest"
 	"github.com/stretchr/testify/require"
@@ -28,6 +29,11 @@ import (
 )
 
 func setup(tb testing.TB) (string, *k8sClient.FakeClientset, kvstore.BackendOperations, allocator.Backend) {
+	tb.Helper()
+	return setupWithReadMode(tb, true)
+}
+
+func setupWithReadMode(tb testing.TB, readFromKVStore bool) (string, *k8sClient.FakeClientset, kvstore.BackendOperations, allocator.Backend) {
 	tb.Helper()
 
 	testutils.IntegrationTest(tb)
@@ -50,7 +56,7 @@ func setup(tb testing.TB) (string, *k8sClient.FakeClientset, kvstore.BackendOper
 				Typ:      &key.GlobalIdentity{},
 				Backend:  kvstoreClient,
 			},
-			ReadFromKVStore: true,
+			ReadFromKVStore: readFromKVStore,
 		})
 	require.NoError(tb, err)
 	require.NotNil(tb, backend)
@@ -196,4 +202,120 @@ func TestGetID(t *testing.T) {
 	returnedKey, err = backend.GetByID(context.Background(), identityID)
 	require.NoError(t, err)
 	require.Nil(t, returnedKey)
+}
+
+func TestAcquireReferenceReadFromCRDRecreatesKVStoreMasterKey(t *testing.T) {
+	kvstorePrefix, _, kvstoreClient, backend := setupWithReadMode(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go backend.ListAndWatch(ctx, NoOpHandler{})
+
+	k := &key.GlobalIdentity{LabelArray: labels.NewLabelsFromSortedList("id=foo").LabelArray()}
+	identityID := idpool.ID(10)
+	_, err := backend.AllocateID(ctx, identityID, k)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		returnedKey, err := backend.GetByID(ctx, identityID)
+		return err == nil && returnedKey != nil
+	}, 10*time.Second, 50*time.Millisecond)
+
+	masterKey := kvstore.JoinKey(kvstorePrefix, "id", identityID.String())
+	require.NoError(t, kvstoreClient.Delete(ctx, masterKey))
+
+	lock, err := backend.Lock(ctx, k)
+	require.NoError(t, err)
+	require.NoError(t, backend.AcquireReference(ctx, identityID, k, lock))
+	require.NoError(t, lock.Unlock(context.Background()))
+
+	master, err := kvstoreClient.Get(ctx, masterKey)
+	require.NoError(t, err)
+	require.Equal(t, k.GetKey(), string(master))
+
+	value, err := kvstoreClient.Get(ctx, kvstore.JoinKey(kvstorePrefix, "value", k.GetKey(), "a"))
+	require.NoError(t, err)
+	require.Equal(t, identityID.String(), string(value))
+}
+
+func TestAcquireReferenceReadFromCRDKeepsExistingKVStoreMasterKey(t *testing.T) {
+	kvstorePrefix, _, kvstoreClient, backend := setupWithReadMode(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go backend.ListAndWatch(ctx, NoOpHandler{})
+
+	k := &key.GlobalIdentity{LabelArray: labels.NewLabelsFromSortedList("id=foo").LabelArray()}
+	identityID := idpool.ID(10)
+	_, err := backend.AllocateID(ctx, identityID, k)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		returnedKey, err := backend.GetByID(ctx, identityID)
+		return err == nil && returnedKey != nil
+	}, 10*time.Second, 50*time.Millisecond)
+
+	masterKey := kvstore.JoinKey(kvstorePrefix, "id", identityID.String())
+	require.NoError(t, kvstoreClient.Update(ctx, masterKey, []byte("id=bar;"), false))
+
+	lock, err := backend.Lock(ctx, k)
+	require.NoError(t, err)
+	require.NoError(t, backend.AcquireReference(ctx, identityID, k, lock))
+	require.NoError(t, lock.Unlock(context.Background()))
+
+	master, err := kvstoreClient.Get(ctx, masterKey)
+	require.NoError(t, err)
+	require.Equal(t, "id=bar;", string(master))
+}
+
+func TestAllocateReadFromCRDReusedIdentityHasKVStoreMasterKey(t *testing.T) {
+	kvstorePrefix, _, kvstoreClient, backend := setupWithReadMode(t, false)
+	ctx := context.Background()
+
+	a, err := allocator.NewAllocator(hivetest.Logger(t), &key.GlobalIdentity{}, backend,
+		allocator.WithMin(1), allocator.WithMax(100), allocator.WithoutGC(), allocator.WithSyncInterval(time.Hour))
+	require.NoError(t, err)
+	t.Cleanup(a.Delete)
+	require.NoError(t, a.WaitForInitialSync(ctx))
+
+	k := &key.GlobalIdentity{LabelArray: labels.NewLabelsFromSortedList("id=foo").LabelArray()}
+	identityID, isNew, _, err := a.Allocate(ctx, k)
+	require.NoError(t, err)
+	require.True(t, isNew)
+
+	lastUse, err := a.Release(ctx, k)
+	require.NoError(t, err)
+	require.True(t, lastUse)
+
+	masterKey := kvstore.JoinKey(kvstorePrefix, "id", identityID.String())
+	require.NoError(t, kvstoreClient.Delete(ctx, masterKey))
+
+	reusedID, isNew, _, err := a.Allocate(ctx, k)
+	require.NoError(t, err)
+	require.False(t, isNew)
+	require.Equal(t, identityID, reusedID)
+
+	master, err := kvstoreClient.Get(ctx, masterKey)
+	require.NoError(t, err)
+	require.Equal(t, k.GetKey(), string(master))
+}
+
+func TestAcquireReferenceReadFromCRDFailureSkipsKVStore(t *testing.T) {
+	kvstorePrefix, _, kvstoreClient, backend := setupWithReadMode(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go backend.ListAndWatch(ctx, NoOpHandler{})
+
+	// The identity doesn't exist as a CRD, so the CRD backend rejects the reference.
+	k := &key.GlobalIdentity{LabelArray: labels.NewLabelsFromSortedList("id=foo").LabelArray()}
+	identityID := idpool.ID(10)
+
+	lock, err := backend.Lock(ctx, k)
+	require.NoError(t, err)
+	require.Error(t, backend.AcquireReference(ctx, identityID, k, lock))
+	require.NoError(t, lock.Unlock(context.Background()))
+
+	master, err := kvstoreClient.Get(ctx, kvstore.JoinKey(kvstorePrefix, "id", identityID.String()))
+	require.NoError(t, err)
+	require.Nil(t, master)
+
+	value, err := kvstoreClient.Get(ctx, kvstore.JoinKey(kvstorePrefix, "value", k.GetKey(), "a"))
+	require.NoError(t, err)
+	require.Nil(t, value)
 }
