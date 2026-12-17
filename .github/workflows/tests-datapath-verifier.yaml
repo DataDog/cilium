@@ -36,6 +36,8 @@ permissions:
   # To be able to set commit status
   statuses: write
 
+cache-mode: read
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -57,7 +59,7 @@ concurrency:
 
 env:
   # renovate: datasource=golang-version depName=go
-  go-version: 1.26.11
+  go-version: 1.26.12
 
 jobs:
   echo-inputs:
@@ -74,12 +76,12 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
   setup-and-test:
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_NV_4CPU_16GB || 'ubuntu-26.04' }}
     name: Setup & Test
     strategy:
       fail-fast: false
@@ -111,7 +113,7 @@ jobs:
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -149,38 +151,47 @@ jobs:
           KERNEL="${{ matrix.kernel }}"
           case "$KERNEL" in
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "5.15") FULL_KERNEL="5.15-20261021.083220" ;;
+            "5.15") FULL_KERNEL="5.15-20261209.112315" ;;
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "6.1") FULL_KERNEL="6.1-20261021.083220" ;;
+            "6.1") FULL_KERNEL="6.1-20261209.112315" ;;
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "6.6") FULL_KERNEL="6.6-20261021.083220" ;;
+            "6.6") FULL_KERNEL="6.6-20261209.112315" ;;
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "6.12") FULL_KERNEL="6.12-20261021.083220" ;;
+            "6.12") FULL_KERNEL="6.12-20261209.112315" ;;
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "6.18") FULL_KERNEL="6.18-20261021.083220" ;;
+            "6.18") FULL_KERNEL="6.18-20261209.112315" ;;
             # renovate: datasource=docker depName=quay.io/lvh-images/complexity-test
-            "7.2") FULL_KERNEL="7.2-20261021.083220" ;;
+            "7.2") FULL_KERNEL="7.2-20261209.112315" ;;
             *) FULL_KERNEL="$KERNEL" ;;
           esac
           echo "full=${FULL_KERNEL}" >> $GITHUB_OUTPUT
 
+      - name: Copy checkouts for the LVH VM
+        run: |
+          mkdir "${RUNNER_TEMP}/lvh-host"
+          for tree in base pull; do
+            if [[ -d "${tree}" ]]; then
+              mkdir "${RUNNER_TEMP}/lvh-host/${tree}"
+              tar -C "${tree}" --exclude=./.git -cf - . | tar -C "${RUNNER_TEMP}/lvh-host/${tree}" -xf -
+            fi
+          done
+
       - name: Provision LVH VMs
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        id: provision-lvh-vms
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           test-name: datapath-bpf-complexity
           image: 'complexity-test'
           image-version: ${{ steps.kernel-version.outputs.full }}
-          host-mount: ./
+          host-mount: ${{ runner.temp }}/lvh-host
           images-folder-parent: "/var/tmp"
           cpu: 4
           # renovate: datasource=github-tags depName=cilium/little-vm-helper
-          lvh-version: "v0.0.33"
+          lvh-version: "v0.0.35"
           install-dependencies: 'true'
           cmd: |
             for i in {1..5}; do curl "https://golang.org" > /dev/null 2>&1 && break || sleep 5; echo "Waiting for systemd-resolved to be ready..."; done
 
-            git config --global --add safe.directory /host/pull
-            git config --global --add safe.directory /host/base
             uname -a
 
             # Use /var/tmp for Go build temporary files to avoid running out
@@ -204,7 +215,7 @@ jobs:
             rm -r /var/tmp/llvm
 
       - name: Run verifier tests (on PR branch)
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         if: ${{ github.event_name == 'workflow_dispatch' }}
         with:
           provision: 'false'
@@ -218,7 +229,7 @@ jobs:
             mv /host/datapath-verifier/verifier-complexity.json /host/datapath-verifier/verifier-complexity-pull.json
 
       - name: Run verifier tests (on base branch)
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -230,12 +241,42 @@ jobs:
             CGO_ENABLED=0 PRIVILEGED_TESTS=true go${{ env.go-version }} test -v -timeout=25m ./pkg/datapath/loader -run "TestPrivilegedVerifier" --cilium-base-path /host/base --kernel-version ${{ matrix.ci-kernel }} --kernel-name ${{ matrix.kernel-name }} --result-dir /host/datapath-verifier
             mv /host/datapath-verifier/verifier-complexity.json /host/datapath-verifier/verifier-complexity-base.json
 
+      - name: Stop the LVH VM
+        if: ${{ always() && steps.provision-lvh-vms.outcome == 'success' }}
+        shell: bash
+        run: |
+          # Nothing in the VM may write to the results while the runner collects them.
+          sudo pkill -f qemu-system || true
+          for _ in $(seq 30); do
+            pgrep -f qemu-system > /dev/null || exit 0
+            sleep 1
+          done
+          echo "::error::The LVH VM is still running"
+          exit 1
+
+      - name: Move verifier results out of the LVH mount
+        if: ${{ always() && steps.provision-lvh-vms.outcome == 'success' }}
+        run: |
+          mkdir "${RUNNER_TEMP}/lvh-results"
+          cd "${RUNNER_TEMP}/lvh-results"
+          sudo mv -T -- "${RUNNER_TEMP}/lvh-host/datapath-verifier" moved
+          if [[ ! -d moved || -L moved ]]; then
+            sudo rm -f -- moved
+            echo "::error::datapath-verifier is not a directory"
+            exit 1
+          fi
+          sudo cp -r --no-dereference -- moved datapath-verifier
+          sudo rm -rf -- moved
+          # The upload reads this tree, so keep only directories and regular files.
+          sudo find ./datapath-verifier ! -type d ! -type f -delete
+          sudo chown -R "$USER:$USER" ./datapath-verifier
+
       - name: Upload artifacts
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: datapath-verifier_${{ matrix.kernel }}
-          path: datapath-verifier
+          path: ${{ runner.temp }}/lvh-results/datapath-verifier
           retention-days: 5
 
   merge-and-diff:
@@ -251,6 +292,11 @@ jobs:
         persist-credentials: false
         # Required by checkout v7+ to fetch fork PR code; see the NOT TRUSTED warning above.
         allow-unsafe-pr-checkout: true
+
+    - name: Set GOPROXY
+      run: |
+        # The trailing slash makes the second entry a retry of proxy.golang.org with its own error cache.
+        echo "GOPROXY=https://proxy.golang.org|https://proxy.golang.org/|direct" >> "$GITHUB_ENV"
 
     - name: Download per-kernel results
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -293,7 +339,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set final commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
           status: ${{ needs.setup-and-test.result == 'success' && needs.merge-and-diff.result || needs.setup-and-test.result }}

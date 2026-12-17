@@ -580,6 +580,11 @@ For such an attacker, our threat matrix is as follows:
 |                  | ability to spoof identities or tamper with policy |
 |                  | enforcement could also allow them to view network |
 |                  | data.                                             |
+|                  | |br| |br|                                         |
+|                  | The ability to modify the CiliumNode resources    |
+|                  | would allow an attacker to perform denial of      |
+|                  | service attacks and to bypass the anti-replay     |
+|                  | protection of IPsec.                              |
 +------------------+---------------------------------------------------+
 | Observability    | Users with permissions to configure workload      |
 | data             | settings could cause denial of service.           |
@@ -591,6 +596,10 @@ Recommended Controls
 - `Kubernetes RBAC`_ should be configured to only grant necessary permissions
   to users and service accounts. Access to resources in the ``kube-system``
   and ``cilium`` namespaces in particular should be highly limited.
+- To isolate LB IPAM pools between tenants, restrict each pool to the intended
+  Service namespaces. See :ref:`LB IPAM security considerations
+  <lb_ipam_security_considerations>` for details on IP allocation and
+  cross-namespace sharing.
 - Review the :ref:`L7-aware traffic management
   <gs_l7_traffic_management>` documentation to understand the security
   implications and implementation details of ``CiliumEnvoyConfig`` (CEC) and

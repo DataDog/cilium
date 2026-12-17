@@ -76,6 +76,8 @@ permissions:
   # To be able to request the JWT from GitHub's OIDC provider
   id-token: write
 
+cache-mode: none
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -106,7 +108,7 @@ env:
   clusterName: ${{ github.event.repository.name }}-${{ github.run_id }}-${{ inputs.UID }}-${{ github.run_attempt }}
   USE_GKE_GCLOUD_AUTH_PLUGIN: True
   # renovate: datasource=docker depName=google/cloud-sdk
-  gcloud_version: 593.0.0
+  gcloud_version: 595.0.0
 
 jobs:
   echo-inputs:
@@ -123,7 +125,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -231,6 +233,21 @@ jobs:
         with:
           version: ${{ env.gcloud_version }}
 
+      - name: Fetch a gcloud access token
+        # gcloud caches the token for the commands below, so a failed token exchange is retried here.
+        run: |
+          for i in 1 2 3; do
+            if timeout 30 gcloud auth print-access-token > /dev/null; then
+              exit 0
+            fi
+            if [ "${i}" -lt 3 ]; then
+              echo "::warning::gcloud could not fetch an access token (attempt ${i}/3), retrying in 5s"
+              sleep 5
+            fi
+          done
+          echo "::error::gcloud could not fetch an access token after 3 attempts"
+          exit 1
+
       - name: Filter Matrix
         id: set-matrix
         env:
@@ -305,7 +322,7 @@ jobs:
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -395,6 +412,21 @@ jobs:
         with:
           version: ${{ env.gcloud_version }}
 
+      - name: Fetch a gcloud access token
+        # gcloud caches the token for the commands below, so a failed token exchange is retried here.
+        run: |
+          for i in 1 2 3; do
+            if timeout 30 gcloud auth print-access-token > /dev/null; then
+              exit 0
+            fi
+            if [ "${i}" -lt 3 ]; then
+              echo "::warning::gcloud could not fetch an access token (attempt ${i}/3), retrying in 5s"
+              sleep 5
+            fi
+          done
+          echo "::error::gcloud could not fetch an access token after 3 attempts"
+          exit 1
+
       - name: Install gke-gcloud-auth-plugin
         run: |
           gcloud components install gke-gcloud-auth-plugin
@@ -459,7 +491,7 @@ jobs:
             --docker-password="${{ secrets.DOCKER_READ_PASSWORD }}"
 
       - name: Install Cilium CLI
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}
@@ -488,6 +520,13 @@ jobs:
           path: untrusted
           sparse-checkout: |
             install/kubernetes/cilium
+
+      - name: Reject symbolic links in the chart checkout
+        run: |
+          if [[ -n "$(find untrusted -type l -print -quit)" ]]; then
+            echo "::error::Symbolic links are not allowed in the chart checkout"
+            exit 1
+          fi
 
       - name: Create custom IPsec secret
         if: ${{ matrix.config.ipsec == true }}

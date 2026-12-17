@@ -3,9 +3,9 @@
 # Copyright Authors of Cilium
 # SPDX-License-Identifier: Apache-2.0
 
-ARG CILIUM_RUNTIME_IMAGE=quay.io/cilium/cilium-runtime:9a557f2c4cbbd9b7e2a693b81a7922590f2ce93a@sha256:565b95fce19eadf50d35095aad234be3945fe8ca1ded5fe03cdd817b51107fea
-ARG TESTER_IMAGE=quay.io/cilium/image-tester:1794818575-a1b0fd6@sha256:2c5528f362a7a0c7057976555f031a5be05c4cf73a8c59e13095c14b5c698c66
-ARG GOLANG_IMAGE=docker.io/library/golang:1.26.11@sha256:f6946db66567acc1497655237e58f06ec3a57478a5e0d67fca29d2ffcf2ea136
+ARG CILIUM_RUNTIME_IMAGE=quay.io/cilium/cilium-runtime:0f9cc149bb2f1810fcc7e1df305d892221154d58@sha256:7c3e306b5b9c434e965d7db1cfc372e05ca04677cc38967a38d71f28c470c56f
+ARG TESTER_IMAGE=quay.io/cilium/image-tester:1797201874-cd005e1@sha256:d4e7de52049e0b1b7dcd40107ab8fbf9d81ee91e765124a6e8da5c463b5516f3
+ARG GOLANG_IMAGE=docker.io/library/golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f
 ARG CILIUM_LLVM_IMAGE=quay.io/cilium/cilium-llvm:19.1.7-1788264345-cbe387d@sha256:9dbf0536ebf99f08bb3989faa8d85aef7345552f322bd745898a6116eef11a6d
 
 FROM ${GOLANG_IMAGE} AS golang-dist

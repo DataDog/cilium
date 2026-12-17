@@ -1062,6 +1062,60 @@ func TestGetDirectionNetworkPolicyCoalescesFiltersByResolvedPort(t *testing.T) {
 	})
 }
 
+func TestGetDirectionNetworkPolicyPortRanges(t *testing.T) {
+	xds := testXdsServer(t)
+	selectors := testSelectorCache.GetSelectorSnapshot()
+	ep := newProxyUpdaterMock(t, 80)
+	egressNamedPorts := getEgressNamedPortsFunc(map[identity.NumericIdentity]uint16{1001: 80, 1002: 80})
+
+	for _, tt := range []struct {
+		direction string
+		ingress   bool
+	}{
+		{direction: "ingress", ingress: true},
+		{direction: "egress"},
+	} {
+		t.Run(tt.direction, func(t *testing.T) {
+			l4DirectionPolicy := &policy.L4DirectionPolicy{
+				PortRules: policy.NewL4PolicyMapWithValues(map[string]*policy.L4Filter{
+					"http/TCP": {
+						PortName:            "http",
+						EndPort:             90,
+						Protocol:            api.ProtoTCP,
+						U8Proto:             u8proto.TCP,
+						Ingress:             tt.ingress,
+						PerSelectorPolicies: policy.L7DataMap{cachedSelector1: nil},
+					},
+					"81-90/TCP": {
+						Port:                81,
+						EndPort:             90,
+						Protocol:            api.ProtoTCP,
+						U8Proto:             u8proto.TCP,
+						Ingress:             tt.ingress,
+						PerSelectorPolicies: policy.L7DataMap{cachedSelector1: nil},
+					},
+					"92-91/TCP": {
+						Port:                92,
+						EndPort:             91,
+						Protocol:            api.ProtoTCP,
+						U8Proto:             u8proto.TCP,
+						Ingress:             tt.ingress,
+						PerSelectorPolicies: policy.L7DataMap{cachedSelector1: nil},
+					},
+				}),
+			}
+			obtained := GetDirectionNetworkPolicy(ep, egressNamedPorts, selectors, l4DirectionPolicy, true, false, false, tt.direction, "", xds.logger, xds.l7RulesTranslator)
+			require.Len(t, obtained, 3)
+			require.Equal(t, uint32(80), obtained[0].GetPort())
+			require.Zero(t, obtained[0].GetEndPort())
+			require.Equal(t, uint32(81), obtained[1].GetPort())
+			require.Equal(t, uint32(90), obtained[1].GetEndPort())
+			require.Equal(t, uint32(92), obtained[2].GetPort())
+			require.Zero(t, obtained[2].GetEndPort())
+		})
+	}
+}
+
 func TestGetDirectionNetworkPolicyEgressNamedPorts(t *testing.T) {
 	xds := testXdsServer(t)
 	selectors := testSelectorCache.GetSelectorSnapshot()
@@ -2732,6 +2786,111 @@ func TestUpdateNetworkPolicyRevertKeepsLocalEndpointStoreAfterStaleDuplicateRemo
 	stalePolicy, err := xds.networkPolicyCache.Lookup(NetworkPolicyTypeURL, staleResourceName)
 	require.NoError(t, err)
 	require.Nil(t, stalePolicy)
+}
+
+func TestUpdateNetworkPolicyLegacyRollback(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		initial bool
+		later   string
+	}{
+		{name: "insert"},
+		{name: "update", initial: true},
+		{name: "superseded insert", later: "update"},
+		{name: "superseded update", initial: true, later: "update"},
+		{name: "deleted insert", later: "delete"},
+		{name: "deleted update", initial: true, later: "delete"},
+		{name: "recreated policy", initial: true, later: "recreate"},
+		{name: "unrelated endpoint", initial: true, later: "unrelated"},
+		{name: "unchanged update", initial: true, later: "unchanged"},
+		{name: "policy changed back", initial: true, later: "changed-back"},
+		{name: "reverted later update", initial: true, later: "reverted"},
+		{name: "protocol version bump", initial: true, later: "resync"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newTestXDSServer(t)
+			lookupPolicy := func(endpointID uint64) proto.Message {
+				t.Helper()
+				resource, err := server.networkPolicyCache.Lookup(NetworkPolicyTypeURL, strconv.FormatUint(endpointID, 10))
+				require.NoError(t, err)
+				return resource
+			}
+			ep := &testableEndpointUpdater{id: 3639, ipv4: "10.240.46.99"}
+			if tt.initial {
+				err, _, finalize := server.UpdateNetworkPolicy(t.Context(), ep, policy.NewEndpointPolicyForTest(types.MockSelectorSnapshot()), nil)
+				require.NoError(t, err)
+				finalize()
+			}
+			previous := lookupPolicy(ep.GetID())
+			updated := policy.NewEndpointPolicyForTest(types.MockSelectorSnapshot())
+			updated.SelectorPolicy.IngressPolicyEnabled = true
+			err, rollback, _ := server.UpdateNetworkPolicy(t.Context(), ep, updated, nil)
+			require.NoError(t, err)
+			require.NotNil(t, rollback)
+			current := lookupPolicy(ep.GetID())
+			require.False(t, proto.Equal(previous, current))
+
+			expected := previous
+			var unrelatedPolicy proto.Message
+			switch tt.later {
+			case "update", "changed-back", "reverted":
+				newer := policy.NewEndpointPolicyForTest(types.MockSelectorSnapshot())
+				newer.SelectorPolicy.EgressPolicyEnabled = true
+				err, laterRollback, finalize := server.UpdateNetworkPolicy(t.Context(), ep, newer, nil)
+				require.NoError(t, err)
+				if tt.later == "reverted" {
+					require.NoError(t, laterRollback())
+					break
+				}
+				finalize()
+				if tt.later == "changed-back" {
+					err, _, finalize = server.UpdateNetworkPolicy(t.Context(), ep, updated, nil)
+					require.NoError(t, err)
+					finalize()
+				}
+				expected = lookupPolicy(ep.GetID())
+			case "delete", "recreate":
+				server.RemoveNetworkPolicy(t.Context(), ep)
+				expected = nil
+				if tt.later == "recreate" {
+					err, _, finalize := server.UpdateNetworkPolicy(t.Context(), ep, updated, nil)
+					require.NoError(t, err)
+					finalize()
+					expected = current
+				}
+			case "unrelated":
+				other := &testableEndpointUpdater{id: 1040, ipv4: "10.240.46.100"}
+				err, _, finalize := server.UpdateNetworkPolicy(t.Context(), other, updated, nil)
+				require.NoError(t, err)
+				finalize()
+				unrelatedPolicy = lookupPolicy(other.GetID())
+			case "unchanged":
+				err, _, finalize := server.UpdateNetworkPolicy(t.Context(), ep, updated, nil)
+				require.NoError(t, err)
+				finalize()
+			case "resync":
+				resources, err := server.networkPolicyCache.GetResources(NetworkPolicyTypeURL, 0, "", nil)
+				require.NoError(t, err)
+				server.networkPolicyCache.EnsureVersion(NetworkPolicyTypeURL, resources.Version+1)
+			}
+
+			require.NoError(t, rollback())
+			require.True(t, proto.Equal(expected, lookupPolicy(ep.GetID())))
+			if unrelatedPolicy != nil {
+				require.True(t, proto.Equal(unrelatedPolicy, lookupPolicy(1040)))
+			}
+			if tt.later == "delete" {
+				replacement := &testableEndpointUpdater{id: 1040, ipv4: ep.ipv4}
+				err, _, finalize := server.UpdateNetworkPolicy(t.Context(), replacement, updated, nil)
+				require.NoError(t, err)
+				finalize()
+				response, err := server.networkPolicyCache.GetResources(NetworkPolicyTypeURL, 0, "", nil)
+				require.NoError(t, err)
+				require.Len(t, response.Resources, 1)
+				require.Equal(t, replacement.GetID(), response.Resources[0].(*cilium.NetworkPolicy).EndpointId)
+			}
+		})
+	}
 }
 
 func TestUpdateNetworkPolicyLegacyACKUsesNodeIP(t *testing.T) {

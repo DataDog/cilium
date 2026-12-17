@@ -40,7 +40,7 @@ runs:
         echo "CILIUM_RUNTIME_IMAGE_PREFIX=quay.io/cilium/" >> $GITHUB_ENV
 
         # renovate: datasource=docker
-        KIND_FAKE_EXTERNAL_TARGET_IMAGE="docker.io/library/nginx:1.31.8-alpine-slim@sha256:4c734d33ee731135dc9f2349914a34551c920f4451fca8bb05bf5880eb9079e8"
+        KIND_FAKE_EXTERNAL_TARGET_IMAGE="docker.io/library/nginx:1.31.11-alpine-slim@sha256:16e1ee2677b0d3bd86f318c5d92e53e77fd84ee60a51313f712b805367059865"
         echo "KIND_FAKE_EXTERNAL_TARGET_IMAGE=$KIND_FAKE_EXTERNAL_TARGET_IMAGE" >> $GITHUB_ENV
 
         # renovate: datasource=github-releases depName=kubernetes-sigs/kind
@@ -52,3 +52,6 @@ runs:
         echo "KIND_VERSION=$KIND_VERSION" >> $GITHUB_ENV
         echo "KIND_K8S_IMAGE=$KIND_K8S_IMAGE" >> $GITHUB_ENV
         echo "KIND_K8S_VERSION=$KIND_K8S_VERSION" >> $GITHUB_ENV
+
+        # The trailing slash makes the second entry a retry of proxy.golang.org with its own error cache.
+        echo "GOPROXY=https://proxy.golang.org|https://proxy.golang.org/|direct" >> $GITHUB_ENV

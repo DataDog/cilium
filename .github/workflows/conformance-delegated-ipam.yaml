@@ -40,6 +40,8 @@ permissions:
   # To be able to set commit status
   statuses: write
 
+cache-mode: none
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -77,15 +79,37 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
+  wait-for-images:
+    name: Wait for images
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout context ref (trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.context-ref || github.sha }}
+          persist-credentials: false
+
+      - name: Wait for images
+        uses: ./.github/actions/wait-for-images
+        with:
+          SHA: ${{ inputs.SHA || github.sha }}
+          images: cilium-ci operator-generic-ci hubble-relay-ci
+          login-host: ${{ vars.DOCKER_READ_HOST }}
+          login-username: ${{ vars.DOCKER_READ_USERNAME }}
+          login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
+          auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
+
   delegated-ipam-conformance-test:
     name: Install and Connectivity Test
+    needs: [wait-for-images]
     env:
       job_name: "Install and Connectivity Test"
-    runs-on: ubuntu-26.04
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_4CPU_16GB || 'ubuntu-26.04' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -97,7 +121,7 @@ jobs:
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -278,6 +302,13 @@ jobs:
           sparse-checkout: |
             install/kubernetes/cilium
 
+      - name: Reject symbolic links in the chart checkout
+        run: |
+          if [[ -n "$(find untrusted -type l -print -quit)" ]]; then
+            echo "::error::Symbolic links are not allowed in the chart checkout"
+            exit 1
+          fi
+
       - name: Create kind cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
@@ -289,7 +320,7 @@ jobs:
           wait: 0
 
       - name: Install Cilium CLI
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}
@@ -305,16 +336,6 @@ jobs:
             --docker-server=${{ vars.DOCKER_READ_HOST }} \
             --docker-username="${{ vars.DOCKER_READ_USERNAME }}" \
             --docker-password="${{ secrets.DOCKER_READ_PASSWORD }}"
-
-      - name: Wait for images to be available
-        uses: ./.github/actions/wait-for-images
-        with:
-          SHA: ${{ steps.vars.outputs.sha }}
-          images: cilium-ci operator-generic-ci hubble-relay-ci
-          login-host: ${{ vars.DOCKER_READ_HOST }}
-          login-username: ${{ vars.DOCKER_READ_USERNAME }}
-          login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
-          auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
 
       - name: Wait for nodes to become ready
         run: |

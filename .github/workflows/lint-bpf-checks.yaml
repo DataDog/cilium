@@ -12,6 +12,8 @@ on:
 
 permissions: read-all
 
+cache-mode: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.after || github.event.merge_group && github.run_id }}
   cancel-in-progress: ${{ !github.event.merge_group }}
@@ -121,6 +123,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Set GOPROXY
+        run: |
+          # The trailing slash makes the second entry a retry of proxy.golang.org with its own error cache.
+          echo "GOPROXY=https://proxy.golang.org|https://proxy.golang.org/|direct" >> "$GITHUB_ENV"
       - name: Build all BPF datapath permutations
         env:
           V: 0
@@ -142,11 +148,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Set GOPROXY
+        run: |
+          # The trailing slash makes the second entry a retry of proxy.golang.org with its own error cache.
+          echo "GOPROXY=https://proxy.golang.org|https://proxy.golang.org/|direct" >> "$GITHUB_ENV"
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: 1.26.11
+          go-version: 1.26.12
       - name: Install Scapy (trace_diff_pkts.py)
         run: |
           sudo apt-get update

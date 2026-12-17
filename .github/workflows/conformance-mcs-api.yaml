@@ -36,6 +36,8 @@ permissions:
   # To be able to set commit status
   statuses: write
 
+cache-mode: read
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -67,7 +69,7 @@ jobs:
   echo-inputs:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     name: Echo Workflow Dispatch Inputs
-    runs-on: ${{ vars.UBUNTU_2604_2CPU_1GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_2CPU_1GB || 'ubuntu-26.04' }}
     steps:
       - name: Echo Workflow Dispatch Inputs
         run: |
@@ -75,16 +77,16 @@ jobs:
 
   commit-status-start:
     name: Commit Status Start
-    runs-on: ${{ vars.UBUNTU_2604_2CPU_1GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_2CPU_1GB || 'ubuntu-26.04' }}
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
   wait-for-images:
     name: Wait for images
-    runs-on: ${{ vars.UBUNTU_2604_2CPU_1GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_2CPU_1GB || 'ubuntu-26.04' }}
     timeout-minutes: 30
     steps:
       - name: Checkout context ref (trusted)
@@ -108,7 +110,7 @@ jobs:
     env:
       job_name: "MCS API Conformance Test"
     needs: [wait-for-images]
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_4CPU_16GB || 'ubuntu-26.04' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -121,7 +123,7 @@ jobs:
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -178,6 +180,13 @@ jobs:
           sparse-checkout: |
             install/kubernetes/cilium
 
+      - name: Reject symbolic links in the chart checkout
+        run: |
+          if [[ -n "$(find untrusted -type l -print -quit)" ]]; then
+            echo "::error::Symbolic links are not allowed in the chart checkout"
+            exit 1
+          fi
+
       - name: Generate Kind configuration files
         run: |
           PODCIDR=10.242.0.0/16 \
@@ -229,7 +238,7 @@ jobs:
           done
 
       - name: Install Cilium CLI
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}
@@ -238,10 +247,10 @@ jobs:
           release-version: ${{ env.CILIUM_CLI_VERSION }}
 
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: 1.26.11
+          go-version: 1.26.12
 
       - name: Install go-junit-report
         timeout-minutes: 15

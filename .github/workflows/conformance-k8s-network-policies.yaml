@@ -16,6 +16,8 @@ env:
   TIMEOUT: 2m
   LOG_TIME: 30m
 
+cache-mode: none
+
 jobs:
   preflight-clusterrole:
     name: Preflight Clusterrole Check
@@ -168,7 +170,7 @@ jobs:
 
       - name: Install Cilium CLI
         if: ${{ always() }}
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}

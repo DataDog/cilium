@@ -4,22 +4,32 @@
 package reflectors
 
 import (
+	"context"
 	"log/slog"
 	"maps"
 	"slices"
 	"testing"
 
+	"github.com/cilium/hive/cell"
 	"github.com/cilium/hive/hivetest"
+	"github.com/cilium/statedb"
+	"github.com/cilium/stream"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cilium/cilium/pkg/annotation"
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
+	"github.com/cilium/cilium/pkg/datapath/tables"
+	"github.com/cilium/cilium/pkg/hive"
 	"github.com/cilium/cilium/pkg/k8s"
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_discovery_v1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/discovery/v1"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/cilium/pkg/k8s/testutils"
 	"github.com/cilium/cilium/pkg/loadbalancer"
+	"github.com/cilium/cilium/pkg/loadbalancer/redirectpolicy/types"
+	"github.com/cilium/cilium/pkg/loadbalancer/writer"
+	"github.com/cilium/cilium/pkg/node"
 	"github.com/cilium/cilium/pkg/source"
 )
 
@@ -142,4 +152,102 @@ func TestConvertEndpointsWeightZeroForcesMaintenance(t *testing.T) {
 	require.Len(t, backends, 1)
 	require.Zero(t, backends[0].Weight)
 	require.Equal(t, loadbalancer.BackendStateMaintenance, backends[0].State)
+}
+
+type serviceEndpointReflectorTestParams struct {
+	cell.In
+
+	DB     *statedb.DB
+	Writer *writer.Writer
+	Nodes  statedb.Table[*node.LocalNode]
+}
+
+func TestServiceEndpointReflectorPreservesSyntheticServices(t *testing.T) {
+	ctx := context.Background()
+	logger := hivetest.Logger(t)
+
+	var p serviceEndpointReflectorTestParams
+	h := hive.New(
+		writer.Cell,
+		cell.Provide(
+			func() loadbalancer.Config { return loadbalancer.DefaultConfig },
+			node.NewLocalNodeTable,
+			statedb.RWTable[*node.LocalNode].ToTable,
+			tables.NewNodeAddressTable,
+			statedb.RWTable[tables.NodeAddress].ToTable,
+			source.NewSources,
+		),
+		cell.Invoke(func(p_ serviceEndpointReflectorTestParams) { p = p_ }),
+	)
+
+	require.NoError(t, h.Start(logger, ctx))
+	t.Cleanup(func() { h.Stop(logger, ctx) })
+
+	testCases := []struct {
+		serviceName loadbalancer.ServiceName
+		src         source.Source
+		kept        bool
+	}{
+		{
+			serviceName: loadbalancer.NewServiceName("test", "pod-hostport"+hostPortServiceNameInfix+"8080-tcp"),
+			src:         source.Kubernetes,
+			kept:        true,
+		},
+		{
+			serviceName: loadbalancer.NewServiceName("test", "lrp-service"+types.LRPServiceNameSuffix),
+			src:         source.Kubernetes,
+			kept:        true,
+		},
+		{
+			serviceName: loadbalancer.NewServiceName("test", "ordinary-service"),
+			src:         source.Kubernetes,
+			kept:        false,
+		},
+		{
+			serviceName: loadbalancer.NewServiceName("test", "file-service"),
+			src:         source.LocalAPI,
+			kept:        true,
+		},
+		{
+			serviceName: loadbalancer.NewServiceName("test", "ordinary-service:healthserver"),
+			src:         source.Local,
+			kept:        true,
+		},
+	}
+
+	// Upsert all services before we run the ServiceEndpointReflector.
+	wtxn := p.Writer.WriteTxn()
+	for _, tc := range testCases {
+		_, err := p.Writer.UpsertService(wtxn, &loadbalancer.Service{
+			Name:   tc.serviceName,
+			Source: tc.src,
+		})
+		require.NoError(t, err)
+	}
+	wtxn.Commit()
+
+	// Trigger reflector resync.
+	params := reflectorParams{
+		DB:          p.DB,
+		Log:         logger,
+		Writer:      p.Writer,
+		Nodes:       p.Nodes,
+		EventStream: stream.Just[event](replaceServicesEvent{}),
+		Config:      loadbalancer.DefaultConfig,
+		SVCMetrics:  NewSVCMetricsNoop(),
+	}
+	require.NoError(t, runServiceEndpointsReflector(
+		context.Background(),
+		&cell.SimpleHealth{},
+		params,
+		func(writer.WriteTxn) {},
+		func(writer.WriteTxn) {},
+	))
+
+	// The sync deletes only the non-synthetic Kubernetes service.
+	rtxn := p.DB.ReadTxn()
+	for _, tc := range testCases {
+		_, _, found := p.Writer.Services().Get(rtxn, loadbalancer.ServiceByName(tc.serviceName))
+		assert.Equalf(t, tc.kept, found, "Unexpected orphan handling: %v (%s)", tc.serviceName, tc.src)
+	}
 }

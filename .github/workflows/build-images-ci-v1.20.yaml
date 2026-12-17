@@ -17,6 +17,8 @@ permissions:
   # To be able to check if base images were built
   actions: read
 
+cache-mode: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.after || (github.event_name == 'merge_group' && github.run_id) }}
   cancel-in-progress: true
@@ -39,7 +41,7 @@ jobs:
   build-and-push-prs:
     timeout-minutes: 45
     name: Build and Push Images
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_4CPU_16GB || 'ubuntu-26.04' }}
     # Also decides the subject of the OIDC token, see the login step below.
     environment:
       name: publish-ci-images
@@ -234,6 +236,7 @@ jobs:
           # Required by checkout v7+ to fetch fork PR code; see the NOT TRUSTED warning above.
           allow-unsafe-pr-checkout: true
           ref: ${{ steps.tag.outputs.sha }}
+          path: untrusted
 
       - name: Check for disk usage
         shell: bash
@@ -242,7 +245,18 @@ jobs:
 
       - name: Copy runtime image tag from untrusted branch
         run: |
-          cp -r .github/actions/set-runtime-image/runtime-image*.txt ../cilium-base-branch/.github/actions/set-runtime-image/
+          src=untrusted/.github/actions/set-runtime-image/runtime-image.txt
+          re='^quay\.io/cilium/cilium-runtime:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$'
+          if [[ -L "${src}" || ! -f "${src}" ]]; then
+            echo "::error::${src} is not a regular file"
+            exit 1
+          fi
+          image="$(<"${src}")"
+          if [[ ! "${image}" =~ ${re} ]]; then
+            echo "::error::${src} does not hold a quay.io/cilium/cilium-runtime:<tag>@sha256:<digest> reference"
+            exit 1
+          fi
+          printf '%s' "${image}" > ../cilium-base-branch/.github/actions/set-runtime-image/runtime-image.txt
 
       - name: Set runtime image environment variable
         uses: ./../cilium-base-branch/.github/actions/set-runtime-image
@@ -255,7 +269,7 @@ jobs:
         id: go-cache
         with:
           path: ${{ runner.temp }}/.cache/go
-          key: ${{ runner.os }}-go-${{ matrix.name }}-cache-${{ hashFiles('**/go.sum') }}
+          key: ${{ runner.os }}-go-${{ matrix.name }}-cache-${{ hashFiles('untrusted/**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-${{ matrix.name }}-cache-
 
@@ -277,7 +291,7 @@ jobs:
         with:
           provenance: false
           context: ${{ runner.temp }}/.cache/go
-          file: ./images/cache/Dockerfile
+          file: untrusted/images/cache/Dockerfile
           push: false
           platforms: linux/amd64
           target: import-cache
@@ -292,7 +306,7 @@ jobs:
         id: check
         run: |
           if [[ -z "${{ matrix.require-dir }}" ]] ||
-             [[ -d "${{ matrix.require-dir }}" ]]; then
+             [[ -d "untrusted/${{ matrix.require-dir }}" ]]; then
             echo build="true" >> $GITHUB_OUTPUT
           fi
 
@@ -332,6 +346,7 @@ jobs:
 
       - name: Tag local module version
         id: create-local-tag
+        working-directory: untrusted
         env:
           PARENT: ${{ steps.tag.outputs.parent_tag }}
         run: |
@@ -348,8 +363,8 @@ jobs:
         if: ${{ steps.check.outputs.build != '' && steps.check-published.outputs.exists != 'true' }}
         with:
           provenance: false
-          context: .
-          file: ${{ matrix.dockerfile }}
+          context: untrusted
+          file: untrusted/${{ matrix.dockerfile }}
           push: true
           platforms: ${{ matrix.platforms }}
           tags: ${{ steps.tag.outputs.normal_tag }}
@@ -391,8 +406,8 @@ jobs:
         if: ${{ steps.check.outputs.build != '' && steps.tag.outputs.race_tag != ''}}
         with:
           provenance: false
-          context: .
-          file: ${{ matrix.dockerfile }}
+          context: untrusted
+          file: untrusted/${{ matrix.dockerfile }}
           push: true
           platforms: linux/amd64
           tags: ${{ steps.tag.outputs.race_tag }}
@@ -409,8 +424,8 @@ jobs:
         if: ${{ steps.check.outputs.build != '' && steps.tag.outputs.unstripped_tag != ''}}
         with:
           provenance: false
-          context: .
-          file: ${{ matrix.dockerfile }}
+          context: untrusted
+          file: untrusted/${{ matrix.dockerfile }}
           push: true
           platforms: linux/amd64
           tags: ${{ steps.tag.outputs.unstripped_tag }}
@@ -422,7 +437,7 @@ jobs:
 
       - name: Generate SBOM, Sign, and Attest Main CI Image
         id: cosign_ci
-        if: ${{ matrix.name != 'cilium-cli' && steps.check.outputs.build != '' }}
+        if: ${{ matrix.name != 'cilium-cli' && steps.check.outputs.build != '' && github.event_name != 'pull_request_target' }}
         # Don't redden a pull request over a syft, quay or sigstore flake.
         continue-on-error: ${{ startsWith(github.event_name, 'pull_request') }}
         uses: ./../cilium-base-branch/.github/actions/cosign
@@ -433,7 +448,7 @@ jobs:
 
       - name: Generate SBOM, Sign, and Attest Race Detection Image
         id: cosign_race
-        if: ${{ matrix.name != 'cilium-cli' && steps.cosign_ci.outcome != 'failure' && steps.docker_build_ci_detect_race_condition.outcome != 'skipped' }}
+        if: ${{ matrix.name != 'cilium-cli' && steps.cosign_ci.outcome != 'failure' && steps.docker_build_ci_detect_race_condition.outcome != 'skipped' && github.event_name != 'pull_request_target' }}
         continue-on-error: ${{ startsWith(github.event_name, 'pull_request') }}
         uses: ./../cilium-base-branch/.github/actions/cosign
         with:
@@ -442,20 +457,9 @@ jobs:
           sbom_name: "ci_race_${{ matrix.name }}_${{ steps.tag.outputs.tag }}"
           install_cosign: 'false'
 
-      - name: Generate SBOM, Sign, and Attest Unstripped Image
-        id: cosign_unstripped
-        if: ${{ matrix.name != 'cilium-cli' && steps.cosign_ci.outcome != 'failure' && steps.docker_build_ci_unstripped.outcome != 'skipped' }}
-        continue-on-error: ${{ startsWith(github.event_name, 'pull_request') }}
-        uses: ./../cilium-base-branch/.github/actions/cosign
-        with:
-          image: "${{ env.REGISTRY_DEV }}/${{ env.ORGANIZATION_DEV }}/${{ matrix.name }}-ci@${{ steps.docker_build_ci_unstripped.outputs.digest }}"
-          image_tag: "${{ env.REGISTRY_DEV }}/${{ env.ORGANIZATION_DEV }}/${{ matrix.name }}-ci:${{ steps.tag.outputs.tag }}-unstripped"
-          sbom_name: "ci_unstripped_${{ matrix.name }}_${{ steps.tag.outputs.tag }}"
-          install_cosign: 'false'
-
       # A tolerated failure reports success in the jobs API, so say it out loud here.
       - name: Warn about unsigned CI images
-        if: ${{ steps.cosign_ci.outcome == 'failure' || steps.cosign_race.outcome == 'failure' || steps.cosign_unstripped.outcome == 'failure' }}
+        if: ${{ steps.cosign_ci.outcome == 'failure' || steps.cosign_race.outcome == 'failure' }}
         shell: bash
         run: |
           echo "::warning title=Unsigned CI image::${{ matrix.name }} was pushed without a cosign signature or an SBOM attestation."
@@ -558,7 +562,7 @@ jobs:
         }}
     steps:
       - name: Generate Github App Token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: generate-token
         with:
           client-id: ${{ secrets.AUTO_COMMENT_BOT_CLIENT_ID }}

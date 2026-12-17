@@ -42,6 +42,8 @@ permissions:
   # To be able to set commit status
   statuses: write
 
+cache-mode: read
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -63,7 +65,7 @@ concurrency:
 
 env:
   # renovate: datasource=golang-version depName=go
-  go-version: 1.26.11
+  go-version: 1.26.12
 
 jobs:
   echo-inputs:
@@ -80,7 +82,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -107,15 +109,18 @@ jobs:
           login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
           auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
 
+  # Push and schedule runs write the caches here, and other runs read them in setup-and-test-dispatch.
   setup-and-test:
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    cache-mode: write
     needs: wait-for-images
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_NV_4CPU_16GB || 'ubuntu-26.04' }}
     name: "Runtime Test (${{matrix.focus}})"
-    env:
+    env: &setup-and-test-env
       # GitHub doesn't provide a way to retrieve the name of a job, so we have
       # to repeated it here.
       job_name: "Runtime Test (${{matrix.focus}})"
-    strategy:
+    strategy: &setup-and-test-strategy
       fail-fast: false
       max-parallel: 2
       matrix:
@@ -125,16 +130,16 @@ jobs:
         include:
           - focus: "privileged"
             # renovate: datasource=docker depName=quay.io/lvh-images/kind
-            lvhImage: "6.18-20261021.083220"
+            lvhImage: "6.18-20261209.112315"
 
     timeout-minutes: 50
-    steps:
+    steps: &setup-and-test-steps
       - name: Set commit status to pending
         # commit-status-start does not re-run, so this is only needed on a re-run. It's ok
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -175,18 +180,27 @@ jobs:
           persist-credentials: false
           # Required by checkout v7+ to fetch fork PR code; see the NOT TRUSTED warning above.
           allow-unsafe-pr-checkout: true
+          path: untrusted
+
+      - name: Copy pull request tree for the LVH VM
+        run: |
+          mkdir "${RUNNER_TEMP}/lvh-host"
+          tar -C untrusted --exclude=./.git -cf - . | tar -C "${RUNNER_TEMP}/lvh-host" -xf -
+          # The runner writes these names into the copy later, so a pull request entry must not redirect them.
+          rm -rf -- "${RUNNER_TEMP}/lvh-host/go-build-cache.tar.zst" "${RUNNER_TEMP}/lvh-host/go-mod-cache.tar.zst" \
+            "${RUNNER_TEMP}/lvh-host/cilium-toolchain-image.tar"
 
       - name: Provision LVH VMs
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           test-name: runtime-tests
           install-dependencies: true
           image-version: "${{ matrix.lvhImage }}"
-          host-mount: ./
+          host-mount: ${{ runner.temp }}/lvh-host
           images-folder-parent: "/var/tmp"
           cpu: 4
           # renovate: datasource=github-tags depName=cilium/little-vm-helper
-          lvh-version: "v0.0.33"
+          lvh-version: "v0.0.35"
           mem: 14G
 
       # Load Golang cache build from GitHub
@@ -196,7 +210,7 @@ jobs:
         id: go-cache
         with:
           path: ${{ runner.temp }}/.cache/go
-          key: ${{ runner.os }}-go-unit-tests-cache-${{ hashFiles('**/go.sum') }}
+          key: ${{ runner.os }}-go-unit-tests-cache-${{ hashFiles('untrusted/**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-unit-tests-cache-
 
@@ -213,8 +227,8 @@ jobs:
           GOCACHE: "${{ runner.temp }}/.cache/go/.cache/go-build"
           GOMODCACHE: "${{ runner.temp }}/.cache/go/pkg"
         run: |
-          mv "${GOCACHE}/go-build-cache.tar.zst" ./go-build-cache.tar.zst || true
-          mv "${GOMODCACHE}/go-mod-cache.tar.zst" ./go-mod-cache.tar.zst || true
+          mv -T -- "${GOCACHE}/go-build-cache.tar.zst" "${RUNNER_TEMP}/lvh-host/go-build-cache.tar.zst" || true
+          mv -T -- "${GOMODCACHE}/go-mod-cache.tar.zst" "${RUNNER_TEMP}/lvh-host/go-mod-cache.tar.zst" || true
 
       - name: Login to docker registry for CI image pull
         if: ${{ vars.DOCKER_AUTH_REQUIRED == 'true' }}
@@ -228,11 +242,11 @@ jobs:
         shell: bash
         run: |
           docker pull ${{ env.REGISTRY_DEV }}/${{ env.ORGANIZATION_DEV }}/cilium-ci:${{ steps.vars.outputs.sha }}
-          docker save ${{ env.REGISTRY_DEV }}/${{ env.ORGANIZATION_DEV }}/cilium-ci:${{ steps.vars.outputs.sha }} -o ./cilium-toolchain-image.tar
+          docker save ${{ env.REGISTRY_DEV }}/${{ env.ORGANIZATION_DEV }}/cilium-ci:${{ steps.vars.outputs.sha }} -o "${RUNNER_TEMP}/lvh-host/cilium-toolchain-image.tar"
 
       - name: Setup runtime
         timeout-minutes: 10
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -262,7 +276,7 @@ jobs:
         id: prepare-tests
         if: ${{ matrix.focus == 'privileged' }}
         timeout-minutes: 10
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -287,7 +301,7 @@ jobs:
         id: run-tests
         if: ${{ matrix.focus == 'privileged' }}
         timeout-minutes: 40
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -298,7 +312,7 @@ jobs:
         id: copy-go-cache
         if: ${{ steps.go-cache.outputs.cache-hit != 'true' && matrix.focus == 'privileged' }}
         timeout-minutes: 10
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -312,10 +326,10 @@ jobs:
           GOCACHE: "${{ runner.temp }}/.cache/go/.cache/go-build"
           GOMODCACHE: "${{ runner.temp }}/.cache/go/pkg"
         run: |
-          ls -lah "./go-build-cache.tar.zst" || true
-          ls -lah "./go-mod-cache.tar.zst" || true
-          mv ./go-build-cache.tar.zst "${GOCACHE}" || true
-          mv ./go-mod-cache.tar.zst "${GOMODCACHE}" || true
+          ls -lah "${RUNNER_TEMP}/lvh-host/go-build-cache.tar.zst" || true
+          ls -lah "${RUNNER_TEMP}/lvh-host/go-mod-cache.tar.zst" || true
+          mv "${RUNNER_TEMP}/lvh-host/go-build-cache.tar.zst" "${GOCACHE}" || true
+          mv "${RUNNER_TEMP}/lvh-host/go-mod-cache.tar.zst" "${GOMODCACHE}" || true
           ls -lah "${GOCACHE}" || true
           ls -lah "${GOMODCACHE}" || true
 
@@ -325,13 +339,20 @@ jobs:
         shell: bash
         run: |
           mkdir -p cilium-junits
-          cd test/
           # junit_filename needs to be the same as the Job Name presented on the
           # GH web UI - In the Summary page of a workflow run, left column
           # "Jobs" - so that we can map the junit file to the right job - step
           # pair on datastudio.
           junit_filename="${{ env.job_name }}.xml"
-          for filename in *.xml; do cp "${filename}" "../cilium-junits/${junit_filename}"; done;
+          dest="${PWD}/cilium-junits/${junit_filename}"
+          # The VM is still up and cannot change a directory that left its mount.
+          reports="${RUNNER_TEMP}/lvh-junits"
+          if sudo mv -T -- "${RUNNER_TEMP}/lvh-host/test" "${reports}" && [[ -d "${reports}" && ! -L "${reports}" ]]; then
+            find "${reports}" -maxdepth 1 -type f -name '*.xml' \
+              -exec cp --no-dereference --remove-destination -- {} "${dest}" \;
+          fi
+          # A report swapped for a link between find and cp arrives as a link.
+          find "${GITHUB_WORKSPACE}/cilium-junits" ! -type f ! -type d -delete
 
       - name: Upload JUnits [junit]
         if: ${{ always() && steps.run-tests.outcome != 'skipped' }}
@@ -352,6 +373,16 @@ jobs:
         with:
           junit-directory: "cilium-junits"
 
+  setup-and-test-dispatch:
+    if: github.event_name != 'push' && github.event_name != 'schedule'
+    needs: wait-for-images
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_NV_4CPU_16GB || 'ubuntu-26.04' }}
+    name: "Runtime Test (${{matrix.focus}})"
+    env: *setup-and-test-env
+    strategy: *setup-and-test-strategy
+    timeout-minutes: 50
+    steps: *setup-and-test-steps
+
   merge-upload:
     if: ${{ always() }}
     name: Merge and Upload Artifacts
@@ -359,7 +390,7 @@ jobs:
     # worth failing over it.
     continue-on-error: ${{ github.event_name == 'workflow_dispatch' && !startsWith(github.event.inputs.PR-number, 'v') }}
     runs-on: ubuntu-26.04
-    needs: setup-and-test
+    needs: [setup-and-test, setup-and-test-dispatch]
     steps:
       - name: Checkout context ref (trusted)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,11 +408,11 @@ jobs:
   commit-status-final:
     if: ${{ always() }}
     name: Commit Status Final
-    needs: setup-and-test
+    needs: [setup-and-test, setup-and-test-dispatch]
     runs-on: ubuntu-26.04
     steps:
       - name: Set final commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
-          status: ${{ needs.setup-and-test.result }}
+          status: ${{ (needs.setup-and-test.result == 'skipped' && needs.setup-and-test-dispatch.result) || needs.setup-and-test.result }}

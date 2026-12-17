@@ -39,7 +39,7 @@ type TranslationInputs struct {
 	TCPRoutes              []gatewayv1.TCPRoute
 	UDPRoutes              []gatewayv1.UDPRoute
 	ReferenceGrants        []gatewayv1.ReferenceGrant
-	Namespaces             []corev1.Namespace
+	NamespaceLabels        helpers.NamespaceLabelIndex
 	BackendTLSPolicies     []gatewayv1.BackendTLSPolicy
 	Services               []corev1.Service
 	ServiceImports         []mcsapiv1beta1.ServiceImport
@@ -53,7 +53,7 @@ type TranslationInputs struct {
 func (r *TranslationInputs) AttachedHTTPRoutes(gw *gatewayv1.Gateway) []gatewayv1.HTTPRoute {
 	var filtered []gatewayv1.HTTPRoute
 	for _, route := range r.HTTPRoutes {
-		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, r.AttachedListenerSets) {
+		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, string(r.GatewayClass.Spec.ControllerName), r.AttachedListenerSets) {
 			filtered = append(filtered, route)
 		}
 	}
@@ -63,7 +63,7 @@ func (r *TranslationInputs) AttachedHTTPRoutes(gw *gatewayv1.Gateway) []gatewayv
 func (r *TranslationInputs) AttachedGRPCRoutes(gw *gatewayv1.Gateway) []gatewayv1.GRPCRoute {
 	var filtered []gatewayv1.GRPCRoute
 	for _, route := range r.GRPCRoutes {
-		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, r.AttachedListenerSets) {
+		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, string(r.GatewayClass.Spec.ControllerName), r.AttachedListenerSets) {
 			filtered = append(filtered, route)
 		}
 	}
@@ -73,7 +73,7 @@ func (r *TranslationInputs) AttachedGRPCRoutes(gw *gatewayv1.Gateway) []gatewayv
 func (r *TranslationInputs) AttachedTLSRoutes(gw *gatewayv1.Gateway) []gatewayv1.TLSRoute {
 	var filtered []gatewayv1.TLSRoute
 	for _, route := range r.TLSRoutes {
-		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, r.AttachedListenerSets) {
+		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, string(r.GatewayClass.Spec.ControllerName), r.AttachedListenerSets) {
 			filtered = append(filtered, route)
 		}
 	}
@@ -83,7 +83,7 @@ func (r *TranslationInputs) AttachedTLSRoutes(gw *gatewayv1.Gateway) []gatewayv1
 func (r *TranslationInputs) AttachedTCPRoutes(gw *gatewayv1.Gateway) []gatewayv1.TCPRoute {
 	var filtered []gatewayv1.TCPRoute
 	for _, route := range r.TCPRoutes {
-		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, r.AttachedListenerSets) {
+		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, string(r.GatewayClass.Spec.ControllerName), r.AttachedListenerSets) {
 			filtered = append(filtered, route)
 		}
 	}
@@ -93,7 +93,7 @@ func (r *TranslationInputs) AttachedTCPRoutes(gw *gatewayv1.Gateway) []gatewayv1
 func (r *TranslationInputs) AttachedUDPRoutes(gw *gatewayv1.Gateway) []gatewayv1.UDPRoute {
 	var filtered []gatewayv1.UDPRoute
 	for _, route := range r.UDPRoutes {
-		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, r.AttachedListenerSets) {
+		if helpers.IsParentAttachable(gw, &route, route.Status.Parents, string(r.GatewayClass.Spec.ControllerName), r.AttachedListenerSets) {
 			filtered = append(filtered, route)
 		}
 	}
@@ -155,8 +155,8 @@ func (l *TranslationInputLoader) SetupIndexes(mgr ctrl.Manager) error {
 		}
 	}
 
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.Gateway{}, indexers.ImplementationGatewayIndex, indexers.GenerateIndexerGatewayByImplementation(l.client, gatewayv1.GatewayController(l.controllerName))); err != nil {
-		return fmt.Errorf("failed to setup field indexer %q: %w", indexers.ImplementationGatewayIndex, err)
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.Gateway{}, indexers.GatewayClassNameIndex, indexers.IndexGatewayByClassName); err != nil {
+		return fmt.Errorf("failed to setup field indexer %q: %w", indexers.GatewayClassNameIndex, err)
 	}
 
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.Gateway{}, helpers.GatewaySecretIndex, indexers.IndexGatewayBySecret); err != nil {
@@ -326,6 +326,10 @@ func (l *TranslationInputLoader) Load(ctx context.Context, scopedLog *slog.Logge
 		}
 		namespaces = namespaceList.Items
 	}
+	namespaceLabels := helpers.NewNamespaceLabelIndex(namespaces)
+	for i := range mergedListeners {
+		mergedListeners[i].NamespaceLabels = namespaceLabels
+	}
 
 	services, serviceImports, err := l.loadReferencedBackendResources(
 		ctx,
@@ -356,7 +360,7 @@ func (l *TranslationInputLoader) Load(ctx context.Context, scopedLog *slog.Logge
 		TCPRoutes:              routeCollections.tcpRoutes,
 		UDPRoutes:              routeCollections.udpRoutes,
 		ReferenceGrants:        grants.Items,
-		Namespaces:             namespaces,
+		NamespaceLabels:        namespaceLabels,
 		BackendTLSPolicies:     btlspList.Items,
 		Services:               services,
 		ServiceImports:         serviceImports,
@@ -618,10 +622,9 @@ func (l *TranslationInputLoader) resolveAllowedListenersFromGateway(ctx context.
 	var listeners []ingestion.ListenerWithContext
 	for _, listener := range gw.Spec.Listeners {
 		listeners = append(listeners, ingestion.ListenerWithContext{
-			Listener:          listener,
-			Source:            gwSource,
-			SourceGeneration:  gw.Generation,
-			AllowedNamespaces: resolveAllowedNamespaces(ctx, l.client, gw.GetNamespace(), listener, scopedLog),
+			Listener:         listener,
+			Source:           gwSource,
+			SourceGeneration: gw.Generation,
 		})
 	}
 
@@ -683,10 +686,9 @@ func (l *TranslationInputLoader) resolveAllowedListenersFromListenerSets(
 		for _, entry := range ls.Spec.Listeners {
 			listener := helpers.ListenerEntryToListener(entry)
 			listeners = append(listeners, ingestion.ListenerWithContext{
-				Listener:          listener,
-				Source:            lsSource,
-				SourceGeneration:  ls.Generation,
-				AllowedNamespaces: resolveAllowedNamespaces(ctx, l.client, ls.GetNamespace(), listener, scopedLog),
+				Listener:         listener,
+				Source:           lsSource,
+				SourceGeneration: ls.Generation,
 			})
 		}
 	}
@@ -790,31 +792,6 @@ func hasAllowedRoutesNamespaceSelector(gw *gatewayv1.Gateway, attachedListenerSe
 		}
 	}
 	return false
-}
-
-func resolveAllowedNamespaces(ctx context.Context, c helpers.ClientReader, listenerNamespace string, listener gatewayv1.Listener, logger *slog.Logger) map[string]struct{} {
-	if listener.AllowedRoutes == nil || listener.AllowedRoutes.Namespaces == nil || listener.AllowedRoutes.Namespaces.From == nil {
-		return map[string]struct{}{listenerNamespace: {}}
-	}
-	switch *listener.AllowedRoutes.Namespaces.From {
-	case gatewayv1.NamespacesFromAll:
-		return nil
-	case gatewayv1.NamespacesFromSame:
-		return map[string]struct{}{listenerNamespace: {}}
-	case gatewayv1.NamespacesFromSelector:
-		nsList := &corev1.NamespaceList{}
-		selector, _ := metav1.LabelSelectorAsSelector(listener.AllowedRoutes.Namespaces.Selector)
-		if err := c.List(ctx, nsList, client.MatchingLabelsSelector{Selector: selector}); err != nil {
-			logger.ErrorContext(ctx, "Unable to list namespaces for listener", logfields.Error, err)
-			return map[string]struct{}{listenerNamespace: {}}
-		}
-		allowed := make(map[string]struct{})
-		for _, ns := range nsList.Items {
-			allowed[ns.Name] = struct{}{}
-		}
-		return allowed
-	}
-	return map[string]struct{}{listenerNamespace: {}}
 }
 
 type routeCollections struct {

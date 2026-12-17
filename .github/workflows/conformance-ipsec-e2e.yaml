@@ -36,6 +36,8 @@ permissions:
   # To be able to set commit status
   statuses: write
 
+cache-mode: read
+
 concurrency:
   # Structure:
   # - Workflow name
@@ -73,7 +75,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -127,7 +129,7 @@ jobs:
   lvh-cache-key:
     name: LVH Cache Key
     # Same runner as the legs, so the key describes the packages they install.
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_NV_4CPU_16GB || 'ubuntu-26.04' }}
     timeout-minutes: 20
     outputs:
       dependency-list-sha: ${{ steps.key.outputs.dependency_list_sha }}
@@ -136,14 +138,14 @@ jobs:
         id: key
         timeout-minutes: 10
         continue-on-error: true
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           derive-dependency-list-sha: 'true'
 
   setup-and-test:
     needs: [wait-for-images, generate-matrix, lvh-cache-key]
     name: 'Setup & Test'
-    runs-on: ${{ vars.UBUNTU_2604_4CPU_16GB || 'ubuntu-26.04' }}
+    runs-on: ${{ vars.UBUNTU_2604_AMD64_NV_4CPU_16GB || 'ubuntu-26.04' }}
     env:
       job_name: 'Setup & Test'
     strategy:
@@ -159,7 +161,7 @@ jobs:
         # to continue on error since the check is reported at the end of the test.
         if: ${{ github.run_attempt != '1' }}
         continue-on-error: true
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -221,6 +223,7 @@ jobs:
           lb-acceleration: ${{ matrix.lb-acceleration }}
           encryption: 'ipsec'
           encryption-node: ${{ matrix.encryption-node }}
+          encryption-strict-egress: ${{ matrix.encryption-strict-egress }}
           egress-gateway: ${{ matrix.egress-gateway }}
           host-fw: ${{ matrix.host-fw }}
           ingress-controller: ${{ matrix.ingress-controller }}
@@ -244,6 +247,8 @@ jobs:
 
       - name: Provision K8s on LVH VM
         if: ${{ steps.cilium-config.outputs.skip != 'true' }}
+        # Includes pulling and exporting images on the runner host.
+        timeout-minutes: 20
         id: lvh-kind
         uses: ./.github/actions/lvh-kind
         with:
@@ -252,7 +257,15 @@ jobs:
           kernel: ${{ steps.kernel-version.outputs.full }}
           kind-params: "${{ steps.kind-params.outputs.params }}"
           kind-image: ${{ env.KIND_K8S_IMAGE }}
+          external-target-image: ${{ env.KIND_FAKE_EXTERNAL_TARGET_IMAGE }}
+          dockerhub-mirror: ${{ vars.LVH_DOCKERHUB_MIRROR }}
+          login-host: ${{ vars.DOCKER_READ_HOST }}
+          login-username: ${{ vars.DOCKER_READ_USERNAME }}
+          login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
+          auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
 
+      # This secret is for Cilium pods inside kind. External targets use the
+      # images prepared on the host and loaded into the VM's Docker daemon.
       - name: Create imagePullSecret
         if: ${{ vars.DOCKER_AUTH_REQUIRED == 'true' && steps.cilium-config.outputs.skip != 'true' }}
         run: |
@@ -283,6 +296,10 @@ jobs:
             EXTRA_CLI_FLAGS+=("--secondary-network-iface=eth1")
           fi
 
+          if [ "${{ matrix.encryption-strict-egress }}" = "true" ]; then
+            EXTRA_CLI_FLAGS+=("--expected-drop-reasons=+Traffic is unencrypted")
+          fi
+
           CONNECTIVITY_TEST_DEFAULTS="${{ steps.e2e_config.outputs.test_flags }} \
                                       --sysdump-hubble-flows-count=1000000 \
                                       --sysdump-hubble-flows-timeout=5m \
@@ -294,7 +311,7 @@ jobs:
 
       - name: Setup bootid file
         if: ${{ steps.cilium-config.outputs.skip != 'true' }}
-        uses: cilium/little-vm-helper@c8b0bfbae3bdda7bc69fb9cd370e4b74ce84986d # v0.0.33
+        uses: cilium/little-vm-helper@fc2d453af4bd06dabf69db583d5dcf1df7918928 # v0.0.35
         with:
           provision: 'false'
           cmd: |
@@ -319,7 +336,7 @@ jobs:
 
       - name: Install Cilium CLI
         if: ${{ steps.cilium-config.outputs.skip != 'true' }}
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}
@@ -340,6 +357,14 @@ jobs:
           path: untrusted
           sparse-checkout: |
             install/kubernetes/cilium
+
+      - name: Reject symbolic links in the chart checkout
+        if: ${{ steps.cilium-config.outputs.skip != 'true' }}
+        run: |
+          if [[ -n "$(find untrusted -type l -print -quit)" ]]; then
+            echo "::error::Symbolic links are not allowed in the chart checkout"
+            exit 1
+          fi
 
       - name: Install Cilium
         if: ${{ steps.cilium-config.outputs.skip != 'true' }}

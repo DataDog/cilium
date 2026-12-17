@@ -36,8 +36,8 @@ permissions:
   pull-requests: read
   # To be able to set commit status
   statuses: write
-  # To be able to request the JWT from GitHub's OIDC provider
-  id-token: write
+
+cache-mode: none
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.PR-number || github.event.after }}
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
@@ -73,17 +73,22 @@ jobs:
           # hard-code the path instead of using ${{ github.repository }} to make sure it works for forked repo as well
           path: src/github.com/cilium/cilium
 
+      - name: Set GOPROXY
+        run: |
+          # The trailing slash makes the second entry a retry of proxy.golang.org with its own error cache.
+          echo "GOPROXY=https://proxy.golang.org|https://proxy.golang.org/|direct" >> "$GITHUB_ENV"
+
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # renovate: datasource=golang-version depName=go
-          go-version: 1.26.11
+          go-version: 1.26.12
           cache: false
 
       - name: Install Ariane linter
         shell: bash
         run: |
-          go install github.com/cilium/ariane/linter@586e65bab2ac5b5a66bd87adf22c10677f7d4a97
+          go install github.com/cilium/ariane/linter@7861f527d0337724e3fb515b86c0496d89989ed1
 
       - name: Lint Ariane config
         shell: bash

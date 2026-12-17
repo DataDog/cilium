@@ -46,8 +46,8 @@ permissions:
   pull-requests: read
   # To be able to set commit status
   statuses: write
-  # To be able to request the JWT from GitHub's OIDC provider
-  id-token: write
+
+cache-mode: none
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.PR-number || github.event.after }}
@@ -62,12 +62,34 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Set initial commit status
-        uses: cilium/actions/set-commit-status@687b48a0547e534dd7270d5069a5ab7967c0e907 # main
+        uses: cilium/actions/set-commit-status@079219db27301da70306eb5c0a038dc21c59781b # main
         with:
           sha: ${{ inputs.SHA || github.sha }}
 
+  wait-for-images:
+    name: Wait for images
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout context ref (trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.context-ref || github.sha }}
+          persist-credentials: false
+
+      - name: Wait for images
+        uses: ./.github/actions/wait-for-images
+        with:
+          SHA: ${{ inputs.SHA || github.sha }}
+          images: cilium-ci operator-generic-ci hubble-relay-ci
+          login-host: ${{ vars.DOCKER_READ_HOST }}
+          login-username: ${{ vars.DOCKER_READ_USERNAME }}
+          login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
+          auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
+
   kubernetes-e2e-net:
     name: K8s Network Policy E2E tests
+    needs: [wait-for-images]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
@@ -141,6 +163,38 @@ jobs:
                 image_pull_progress_timeout = "60s"
           EOF
 
+      - name: Checkout Kubernetes source for agnhost
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kubernetes/kubernetes
+          ref: ${{ env.KIND_K8S_VERSION }}
+          path: kubernetes
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go for agnhost
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: kubernetes/.go-version
+          cache: false
+
+      - name: Load agnhost with the SCTP porter fix
+        run: |
+          # Drop this step once upstream agnhost porter reads the SCTP request before replying.
+          cd kubernetes
+          git apply ../contrib/testing/agnhost-porter-sctp-read-request.patch
+          AGNHOST_TAG=$(sed -nE 's/^\s*configs\[Agnhost\] = Config\{list\.PromoterE2eRegistry, "agnhost", "([^"]+)"\}$/\1/p' test/utils/image/manifest.go)
+          AGNHOST_IMAGE="registry.k8s.io/e2e-test-images/agnhost:${AGNHOST_TAG}"
+          if ! /usr/local/bin/e2e.test --list-images | grep -qxF "${AGNHOST_IMAGE}"; then
+            echo "e2e.test does not use ${AGNHOST_IMAGE}"
+            exit 1
+          fi
+          BUILD_DIR=$(mktemp -d)
+          CGO_ENABLED=0 go build -o "${BUILD_DIR}/agnhost" ./test/images/agnhost
+          printf 'FROM %s\nCOPY agnhost /agnhost\n' "${AGNHOST_IMAGE}" > "${BUILD_DIR}/Dockerfile"
+          docker build -t "${AGNHOST_IMAGE}" "${BUILD_DIR}"
+          /usr/local/bin/kind load docker-image --name ${{ env.cluster_name }} "${AGNHOST_IMAGE}"
+
       - name: Workaround CoreDNS for IPv6 airgapped
         if: ${{ matrix.ipFamily == 'ipv6' }}
         run: |
@@ -200,7 +254,7 @@ jobs:
           echo sha=${{ steps.default_vars.outputs.sha }} >> $GITHUB_OUTPUT
 
       - name: Install Cilium CLI
-        uses: cilium/cilium-cli@506c6d8cd165e56a36ce97ed31f67c92d4ae72e1 # v0.20.3
+        uses: cilium/cilium-cli@ff1bd4e158ce0247aab6dbcaeea12eed27b3eb38 # main
         with:
           skip-build: ${{ env.CILIUM_CLI_SKIP_BUILD }}
           image-repo: ${{ env.CILIUM_CLI_IMAGE_REPO }}
@@ -217,17 +271,6 @@ jobs:
             --docker-username="${{ vars.DOCKER_READ_USERNAME }}" \
             --docker-password="${{ secrets.DOCKER_READ_PASSWORD }}"
 
-      - name: Wait for images to be available
-        timeout-minutes: 30
-        uses: ./.github/actions/wait-for-images
-        with:
-          SHA: ${{ steps.vars.outputs.sha }}
-          images: cilium-ci operator-generic-ci hubble-relay-ci
-          login-host: ${{ vars.DOCKER_READ_HOST }}
-          login-username: ${{ vars.DOCKER_READ_USERNAME }}
-          login-password: ${{ secrets.DOCKER_READ_PASSWORD }}
-          auth-required: ${{ vars.DOCKER_AUTH_REQUIRED }}
-
       # Warning: since this is a privileged workflow, subsequent workflow job
       # steps must take care not to execute untrusted code.
       - name: Checkout pull request branch (NOT TRUSTED)
@@ -240,6 +283,13 @@ jobs:
           path: untrusted
           sparse-checkout: |
             install/kubernetes/cilium
+
+      - name: Reject symbolic links in the chart checkout
+        run: |
+          if [[ -n "$(find untrusted -type l -print -quit)" ]]; then
+            echo "::error::Symbolic links are not allowed in the chart checkout"
+            exit 1
+          fi
 
       - name: Install Cilium
         id: install-cilium
