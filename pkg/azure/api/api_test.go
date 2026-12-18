@@ -839,7 +839,7 @@ func TestAssignPrivateIpAddressesVMSSDropsRejectedPrefixes(t *testing.T) {
 			vmssTestModelConfig("primary", true, nil),
 			vmssTestModelConfig("Cilium-vwxz2456", false, new(int32(28))),
 			vmssTestModelConfig("Cilium-789bcdfg", false, new(int32(28))),
-			vmssTestModelConfig("user-managed", false, nil),
+			vmssTestModelConfig("user-managed", false, new(int32(28))),
 		),
 		nic: vmssTestNIC(
 			vmssTestNICConfig("primary", "10.0.0.4"),
@@ -865,7 +865,7 @@ func TestAssignPrivateIpAddressesVMSSDropsRejectedPrefixes(t *testing.T) {
 func TestUnassignPrivateIpAddressesVMSSCleansUpInOneUpdate(t *testing.T) {
 	transport := &vmssTestTransport{
 		vm: failedVMSSTestVM(
-			vmssTestModelConfig("primary", true, nil),
+			vmssTestModelConfig("Cilium-hjkmnpqr", true, nil),
 			vmssTestModelConfig("Cilium-vwxz2456", false, new(int32(28))),
 			vmssTestModelConfig("Cilium-bcdfghjk", false, new(int32(28))),
 			vmssTestModelConfig("Cilium-789bcdfg", false, new(int32(28))),
@@ -873,7 +873,6 @@ func TestUnassignPrivateIpAddressesVMSSCleansUpInOneUpdate(t *testing.T) {
 			vmssTestModelConfig("user-managed", false, nil),
 		),
 		nic: vmssTestNIC(
-			vmssTestNICConfig("primary", "10.0.0.4"),
 			vmssTestNICConfig("Cilium-vwxz2456", "10.0.0.16/28"),
 			vmssTestNICConfig("Cilium-bcdfghjk", "10.0.0.32/28"),
 		),
@@ -883,5 +882,5 @@ func TestUnassignPrivateIpAddressesVMSSCleansUpInOneUpdate(t *testing.T) {
 	require.NoError(t, c.UnassignPrivateIpAddressesVMSS(t.Context(), "0", "vmss1", "nic0", []netip.Prefix{netip.MustParsePrefix("10.0.0.32/28")}))
 
 	require.Len(t, transport.updates, 1)
-	require.Equal(t, []string{"primary", "Cilium-vwxz2456", "user-managed"}, ipConfigNames(submittedIPConfigs(t, transport.updates[0])))
+	require.Equal(t, []string{"Cilium-hjkmnpqr", "Cilium-vwxz2456", "user-managed"}, ipConfigNames(submittedIPConfigs(t, transport.updates[0])))
 }
